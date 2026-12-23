@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="base" x1="18" y1="9" x2="110" y2="120" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4b477a"/>
+      <stop offset="1" stop-color="#34325b"/>
+    </linearGradient>
+    <linearGradient id="forward" x1="26" y1="36" x2="106" y2="54" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#c0ceff"/>
+      <stop offset="1" stop-color="#f2f5ff"/>
+    </linearGradient>
+    <linearGradient id="return" x1="24" y1="39" x2="103" y2="54" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#82b8f5"/>
+      <stop offset="1" stop-color="#adceff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#base)" d="M44 7H95Q121 7 121 32V83Q121 92 115 99L99 115Q93 121 84 121H32Q7 121 7 96V45Q7 36 13 30L29 14Q35 7 44 7Z"/>
+  <path fill="url(#return)" transform="rotate(180 64 64)" d="M25 38H71L66 32Q63 28 69 28H84Q87 28 90 31L106 47Q109 50 106 53L85 74Q83 76 80 74L72 66H61L74 51H25Q21 51 21 47V42Q21 38 25 38Z"/>
+  <path fill="url(#forward)" d="M25 38H71L66 32Q63 28 69 28H84Q87 28 90 31L106 47Q109 50 106 53L85 74Q83 76 80 74L72 66H61L74 51H25Q21 51 21 47V42Q21 38 25 38Z"/>
+</svg>

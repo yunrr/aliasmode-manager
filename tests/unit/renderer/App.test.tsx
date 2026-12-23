@@ -1,0 +1,168 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, expect, it, vi } from 'vitest'
+import { ManagerView } from '../../../src/renderer/App'
+import { PreviewEntry } from '../../../src/renderer/PreviewEntry'
+import { createDemoAdapter, createDemoState } from '../../../src/renderer/demo'
+import { filterNodes, pickerNodes } from '../../../src/renderer/model'
+import { ManagerStateDtoSchema, safeError } from '../../../src/shared/contracts'
+
+const dialog = () => within(screen.getByRole('dialog'))
+const nav = (name: string) => screen.getByRole('button', { name })
+
+describe('independent workspace and port drafts', () => {
+  it('validates synthetic DTOs, including the virtualized 10k fixture, and filters names and subscription without locator fields', () => {
+    for (const size of [120, 10_000]) expect(ManagerStateDtoSchema.safeParse(createDemoState(size)).success).toBe(true)
+    const { nodes, sources } = createDemoState()
+    const rows = pickerNodes(nodes, sources)
+    expect(filterNodes(rows, 'mARina 01').map(row => row.name)).toEqual(['新加坡 · Marina 01'])
+    expect(filterNodes(rows, 'mERiDian').every(row => row.sourceId === sources[1].id)).toBe(true)
+    expect(filterNodes(rows, 'tokyo 02', sources[1].id)).toEqual([])
+  })
+
+  it('preserves synthetic metadata on omitted edits and does not expose a replacement URL', async () => {
+    const adapter = createDemoAdapter()
+    const { revision, sources: [source], portBindings: [binding] } = createDemoState()
+    const request = { expectedRevision: revision, id: source.id }
+    expect(await adapter.saveSubscription(request)).toMatchObject({ ok: true, value: { revision } })
+    const url = 'https://feed.example/replacement'
+    const replaced = await adapter.saveSubscription({ ...request, url })
+    if (!replaced.ok) throw new Error('synthetic URL replacement failed')
+    expect(replaced.value.revision).toBe(revision + 1)
+    expect(replaced.value.sources[0]).toMatchObject({ id: source.id, subscriptionName: source.subscriptionName })
+    expect(JSON.stringify(replaced.value)).not.toContain(url)
+    const draft = { id: binding.id, port: 11808, nodeId: binding.nodeId }
+    const moved = await adapter.saveBinding({ expectedRevision: replaced.value.revision, binding: draft })
+    if (!moved.ok) throw new Error('synthetic port edit failed')
+    expect(moved.value.portBindings[0]).toMatchObject({ ...draft, label: binding.label })
+    const cleared = await adapter.saveBinding({ expectedRevision: moved.value.revision, binding: { ...draft, label: '' } })
+    if (!cleared.ok) throw new Error('synthetic port label clear failed')
+    expect(cleared.value.portBindings[0].label).toBe('')
+  })
+
+  it('requires explicit demo opt-in, never reads the preload bridge in demo, and uses clear loading and empty states', async () => {
+    const blocked = render(<PreviewEntry search="" />)
+    expect(screen.getByRole('heading', { name: '桌面接口不可用' })).toBeVisible()
+    blocked.unmount()
+    const loading = render(<PreviewEntry search="?demo=1&scenario=loading" />)
+    expect(screen.getByRole('region', { name: '正在载入工作空间' })).toHaveAttribute('aria-busy', 'true')
+    expect(nav('添加端口')).toBeDisabled()
+    loading.unmount()
+    render(<PreviewEntry search="?demo=1&scenario=empty" />)
+    expect(await screen.findByText('从第一个稳定端口开始')).toBeVisible()
+    fireEvent.click(nav('订阅管理'))
+    expect(screen.getByRole('heading', { name: /订阅管理/ })).toBeVisible()
+    expect(screen.getByRole('form', { name: '快速添加订阅' })).toBeVisible()
+    const list = within(screen.getByRole('region', { name: '订阅列表' }))
+    expect(list.getByRole('heading', { name: '添加你的第一条订阅' })).toBeVisible()
+    expect(list.getByText(/Clash\/Mihomo.*明文或 Base64/)).toBeVisible()
+    expect(nav('更新全部')).toBeDisabled()
+    fireEvent.click(list.getByRole('button', { name: '添加第一条订阅' }))
+    const link = dialog().getByLabelText('HTTPS 订阅链接')
+    expect(link).toHaveAccessibleDescription(/公网 HTTPS.*Clash\/Mihomo.*明文或 Base64/)
+    expect(link).not.toHaveAccessibleDescription(/Hysteria2|VLESS|WS TLS|TCP Reality/)
+    expect(link).toHaveAccessibleDescription(/不支持.*原文.*单个节点链接/)
+    fireEvent.change(dialog().getByRole('textbox', { name: '订阅名称' }), { target: { value: '合成订阅' } })
+    fireEvent.change(link, { target: { value: 'vless://synthetic.example' } })
+    fireEvent.click(dialog().getByRole('button', { name: '添加并读取' }))
+    expect(dialog().getByRole('alert')).toHaveTextContent(/请输入.*公网 HTTPS 订阅链接/)
+    expect(link).toHaveValue('')
+  })
+
+  it('shows a fixed format hint for subscription saves and updates without exposing link or response details', async () => {
+    const adapter = createDemoAdapter()
+    const state = createDemoState()
+    const [source] = state.sources
+    const url = 'https://feed.example/synthetic-format-check'
+    const rawDetail = 'synthetic upstream detail'
+    const error = safeError('SUBSCRIPTION_FORMAT', 'subscription', `${rawDetail}: ${url}`)
+    const untrusted = { ...error, safeMessage: `${rawDetail}: ${url}` }
+    const save = vi.spyOn(adapter, 'saveSubscription').mockResolvedValue({ ok: false, error: untrusted })
+    vi.spyOn(adapter, 'updateSubscriptions').mockResolvedValue({
+      ok: true, value: { state, results: [{ id: source.id, ok: false, error: untrusted }] },
+    })
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    fireEvent.click(nav('订阅管理'))
+    fireEvent.click(await screen.findByRole('button', { name: `编辑 ${source.subscriptionName}` }))
+    const link = dialog().getByLabelText('新订阅链接（可选）')
+    expect(link).toHaveAccessibleDescription(/公网 HTTPS.*YAML.*Base64.*不会显示旧链接/)
+    expect(link).toHaveValue('')
+    fireEvent.change(link, { target: { value: url } })
+    fireEvent.click(dialog().getByRole('button', { name: '保存订阅' }))
+    const alert = await dialog().findByRole('alert')
+    expect(alert).toHaveTextContent(error.safeMessage)
+    expect(alert).toHaveTextContent(/无法识别订阅格式.*Clash\/Mihomo/)
+    expect(save).toHaveBeenCalledWith({ expectedRevision: state.revision, id: source.id, url })
+    expect(link).toHaveValue('')
+    expect(alert).not.toHaveTextContent(rawDetail)
+    expect(alert).not.toHaveTextContent(url)
+    fireEvent.click(dialog().getByRole('button', { name: '取消' }))
+    fireEvent.click(nav(`更新 ${source.subscriptionName}`))
+    const outcome = await screen.findByText('更新失败 · 已保留上次数据')
+    expect(outcome.parentElement).toHaveTextContent(error.safeMessage)
+    expect(outcome.parentElement).not.toHaveTextContent(rawDetail)
+    expect(outcome.parentElement).not.toHaveTextContent(url)
+  })
+
+  it('keeps a keyboard picker with grouped filtering, disabled invalid nodes, focus restoration, and draft-only assignment', async () => {
+    const user = userEvent.setup()
+    render(<ManagerView adapter={createDemoAdapter()} mode="synthetic" />)
+    const open = await screen.findByRole('button', { name: '为端口 10809 选择节点' })
+    await user.click(open)
+    const input = dialog().getByRole('combobox')
+    expect(input).toHaveFocus()
+    expect(dialog().getByRole('option', { name: /Duplicate/ })).toHaveAttribute('aria-disabled', 'true')
+    expect(dialog().getByRole('option', { name: /Resource/ })).toHaveAttribute('aria-disabled', 'true')
+    await user.keyboard('{Escape}')
+    expect(open).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await user.click(dialog().getByRole('button', { name: /Meridian/ }))
+    await user.type(dialog().getByRole('combobox'), 'mARina 01')
+    await waitFor(() => expect(dialog().getAllByRole('option')).toHaveLength(1))
+    await user.type(dialog().getByRole('combobox'), '{ArrowDown}{Enter}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(open).toHaveTextContent('Marina 01')
+    expect(screen.getByText('端口 10809 的草稿已保存；运行配置未变。')).toBeVisible()
+  })
+
+  it('validates empty draft CRUD, preserves existing bindings on metadata edit, and confirms destructive actions', async () => {
+    const user = userEvent.setup()
+    const adapter = createDemoAdapter()
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    await user.click(await screen.findByRole('button', { name: '编辑端口 10809' }))
+    await user.clear(dialog().getByRole('spinbutton'))
+    await user.type(dialog().getByRole('spinbutton'), '10808')
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    expect(dialog().getByRole('alert')).toHaveTextContent('此端口已存在')
+    await user.clear(dialog().getByRole('spinbutton'))
+    await user.type(dialog().getByRole('spinbutton'), '11809')
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    const binding = await screen.findByRole('button', { name: '为端口 11809 选择节点' })
+    expect(binding).toHaveTextContent('Tokyo 02')
+    await user.click(nav('添加端口'))
+    await user.type(dialog().getByRole('spinbutton'), '70000')
+    await user.click(dialog().getByRole('button', { name: '添加空端口' }))
+    expect(dialog().getByRole('alert')).toHaveTextContent('唯一整数端口')
+    await user.clear(dialog().getByRole('spinbutton'))
+    await user.type(dialog().getByRole('spinbutton'), '12111')
+    await user.click(dialog().getByRole('button', { name: '添加空端口' }))
+    expect(await screen.findByRole('button', { name: '为端口 12111 选择节点' })).toHaveTextContent('不生成监听器')
+    await user.click(nav('删除端口 12111'))
+    await user.keyboard('{Escape}')
+    expect(nav('删除端口 12111')).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await user.click(dialog().getByRole('button', { name: '确认删除草稿' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '删除端口 12111' })).not.toBeInTheDocument())
+  })
+
+  it('selects light, dark and default system theme without storing workspace data', () => {
+    render(<ManagerView adapter={createDemoAdapter('loading')} mode="synthetic" />)
+    fireEvent.click(nav('深色'))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'dark')
+    fireEvent.click(nav('浅色'))
+    expect(document.documentElement).toHaveAttribute('data-theme', 'light')
+    fireEvent.click(nav('跟随系统'))
+    expect(nav('跟随系统')).toHaveAttribute('aria-pressed', 'true')
+    expect(document.documentElement).toHaveAttribute('data-theme', 'light')
+  })
+})

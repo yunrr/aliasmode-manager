@@ -1,0 +1,363 @@
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { Check, CircleAlert, FlaskConical, Layers3, Loader2, Monitor, Moon, Network, Rss, Settings2, ShieldCheck, Sun } from 'lucide-react'
+import type { ApiResult, BindingDto, ManagerStateDto, SaveSubscriptionRequest, SourceDto, StandaloneCommand } from '../shared/contracts'
+import type { RendererAdapter, RunAction } from './adapter'
+import type { DemoScenario } from './demo'
+import aliasmodeIcon from './assets/aliasmode.svg'
+import { assignmentBlocker, directSubscriptionRoute, errorLabel, sameSubscriptionRoute, subscriptionRouteTarget, type Theme } from './model'
+import { NodePicker } from './NodePicker'
+import { pingAction, useNodePing } from './node-ping'
+import { Nodes } from './Nodes'
+import { Modal, ModalBody } from './Operations'
+import { PortHeading, Ports } from './Ports'
+import { mayInterrupt, standaloneConfirmation, standaloneError, StandaloneRuntime, StandaloneSettings, trayFeedbackFromError, trayFeedbackFromStatus, useStandaloneStatus, type StandaloneConfirmation, type TrayFeedback } from './Standalone'
+import { QuickSubscriptionForm, SubscriptionForm, SubscriptionHeading, Subscriptions, type UpdateOutcome } from './Subscriptions'
+import { SubscriptionRouteForm, SubscriptionRouteSummary } from './SubscriptionRoute'
+import { useSubscriptionSync } from './subscription-sync'
+
+const navigation = [
+  { id: 'ports', title: '端口分配', icon: Network },
+  { id: 'nodes', title: '节点目录', icon: Layers3 },
+  { id: 'subscriptions', title: '订阅管理', icon: Rss },
+  { id: 'settings', title: '设置', icon: Settings2 },
+] as const
+
+type ModalState = { kind: 'binding'; binding?: BindingDto } | { kind: 'delete' | 'picker'; binding: BindingDto }
+  | { kind: 'subscription'; source?: SourceDto } | { kind: 'deleteSubscription'; source: SourceDto } | { kind: 'subscriptionRoute' }
+  | { kind: 'standalone'; action: StandaloneConfirmation; expectedRevision?: number; interrupts: boolean; consumed?: boolean }
+
+interface ManagerViewProps {
+  adapter: RendererAdapter
+  mode: 'synthetic' | 'desktop'
+  scenario?: DemoScenario
+  onScenarioChange?: (scenario: DemoScenario) => void
+}
+
+export function ManagerView(props: ManagerViewProps) {
+  const [owner, setOwner] = useState({ adapter: props.adapter, epoch: 0 })
+  if (owner.adapter !== props.adapter) setOwner({ adapter: props.adapter, epoch: owner.epoch + 1 })
+  return <Workspace key={owner.epoch} {...props} />
+}
+
+function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: ManagerViewProps) {
+  const synthetic = mode === 'synthetic'
+  const [state, setState] = useState<ManagerStateDto | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [notice, setNotice] = useState('')
+  const [operation, setOperation] = useState<string | null>(null)
+  const [stale, setStale] = useState(false)
+  const [theme, setTheme] = useState<Theme>('system')
+  const [page, setPage] = useState<(typeof navigation)[number]['id']>('ports')
+  const [modal, setModal] = useState<ModalState | null>(null)
+  const [updates, setUpdates] = useState<ReadonlyMap<string, UpdateOutcome>>(new Map())
+  const [retry, setRetry] = useState(0)
+  const main = useRef<HTMLElement>(null)
+  const opener = useRef<HTMLElement | null>(null)
+  const running = useRef(false)
+  const live = useRef(false)
+  const initial = useRef<{ retry: number; request: Promise<ApiResult<ManagerStateDto>> } | null>(null)
+  const [commandPending, setCommandPending] = useState<StandaloneCommand['action'] | null>(null)
+  const [trayFeedback, setTrayFeedback] = useState<TrayFeedback | null>(null)
+  useLayoutEffect(() => { live.current = true; return () => { live.current = false } }, [])
+
+  useEffect(() => {
+    let current = true
+    if (initial.current?.retry !== retry) initial.current = { retry, request: Promise.resolve().then(() => adapter.getState()) }
+    void initial.current.request.then(result => {
+      if (!current) return
+      if (result.ok) {
+        setState({ ...result.value }); setLoadError(null); setStale(false); setUpdates(new Map())
+      } else { setLoadError(errorLabel(result.error)); setStale(true) }
+    }).catch(() => { if (current) { setLoadError('无法载入工作空间，请重试。'); setStale(true) } })
+      .finally(() => { if (current && retry) { running.current = false; setOperation(null) } })
+    return () => { current = false }
+  }, [adapter, retry])
+
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    const update = () => { document.documentElement.dataset.theme = theme === 'system' ? (media.matches ? 'dark' : 'light') : theme }
+    update(); media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [theme])
+
+  const busy = !!operation || stale || !state
+  const subscriptionRoute = state?.subscriptionRoute ?? directSubscriptionRoute
+  const routeTarget = state && page === 'subscriptions' && subscriptionRoute.mode === 'node' ? subscriptionRouteTarget(state, subscriptionRoute.nodeId) : null
+  const downloadBlocked = routeTarget?.eligible === false
+  const subscriptionsBusy = busy || !!modal
+  const publish = useCallback((value: ManagerStateDto) => {
+    setState(current => current && current.revision >= value.revision ? current : { ...value })
+  }, [])
+  const manualOnlyRoute = subscriptionRoute.mode === 'node'
+  const syncEnabled = !subscriptionsBusy && !manualOnlyRoute && (state?.sources.some(source => !!source.autoUpdateMinutes) ?? false)
+  const invalidateSubscriptionSync = useSubscriptionSync(adapter, syncEnabled, running, publish)
+  const directoryNodes = page === 'subscriptions' ? state?.nodes : undefined
+  const unavailableBySource = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const node of directoryNodes ?? []) {
+      if (node.sourceStatus !== 'missing' && assignmentBlocker(node)) counts.set(node.sourceId, (counts.get(node.sourceId) ?? 0) + 1)
+    }
+    return counts
+  }, [directoryNodes])
+  const busyReason = operation ? `正在${operation}，请稍候。` : stale ? '工作空间版本待更新，请重新载入。' : '工作空间尚未载入。'
+  const currentPage = navigation.find(item => item.id === page)!
+  const standalone = useStandaloneStatus(adapter, page !== 'subscriptions', state, commandPending)
+  const standaloneBlock = busy ? busyReason : null
+  const unversionedBlock = operation ? busyReason : null
+  const standaloneBlockFor = (action: StandaloneCommand['action']) => action === 'chooseCore' || action === 'restart' ? standaloneBlock : unversionedBlock
+  const pingBlock = busy ? busyReason : synthetic ? null : !standalone.status ? '独立内核状态尚不可用。' : !standalone.status.configured ? '请先在设置中确认可信 Mihomo 内核。' : null
+
+  const run: RunAction = async (label, request, options = {}) => {
+    if (running.current) return null
+    running.current = true
+    invalidateSubscriptionSync()
+    setOperation(label); setActionError(null); setNotice('')
+    const current = () => live.current && options.isCurrent?.() !== false
+    let value = null
+    try {
+      const result = await request()
+      if (!current()) return null
+      if (!result.ok) {
+        if (result.error.code === 'REVISION_CONFLICT') setStale(true)
+        if (options.onError) options.onError(result.error)
+        else setActionError(errorLabel(result.error))
+        return null
+      }
+      value = result.value
+      options.after?.(value)
+      return value
+    } catch {
+      if (current()) {
+        if (options.onError) options.onError(null)
+        else {
+          setStale(true)
+          setActionError(`${label}的返回结果不可用。请重新载入工作空间确认，不要重复提交。`)
+        }
+      }
+      return null
+    } finally {
+      try { if (current()) options.settled?.(value) }
+      finally { running.current = false; if (live.current) setOperation(null) }
+    }
+  }
+
+  const ping = useNodePing(adapter, state, run, pingBlock, stale, synthetic)
+  const globalPingSummary = page === 'nodes' && ping.catalogBatch ? '' : ping.summary
+  function open(next: ModalState, button: HTMLElement) {
+    if (running.current) return
+    invalidateSubscriptionSync()
+    opener.current = button
+    setActionError(null); setModal(next)
+  }
+  function close() { setModal(null); setActionError(null) }
+  function restoreFocus() {
+    if (opener.current?.isConnected && !opener.current.matches(':disabled')) opener.current.focus()
+    else main.current?.focus()
+  }
+  function reload() {
+    if (running.current) return
+    running.current = true
+    setStale(true); setLoadError(null); setActionError(null); setNotice(''); setOperation('重新载入'); setRetry(value => value + 1)
+  }
+  function navigate(next: typeof page) {
+    if (modal) return
+    setPage(next); setActionError(null); setNotice('')
+    main.current?.focus({ preventScroll: true }); document.scrollingElement?.scrollTo({ top: 0 })
+  }
+  function openStandalone(action: StandaloneConfirmation, button: HTMLButtonElement) {
+    if (standaloneBlockFor(action) || !standalone.status?.configured) return
+    open({ kind: 'standalone', action, expectedRevision: state?.revision, interrupts: mayInterrupt(standalone.status) }, button)
+  }
+  function manageStandalone(action: StandaloneCommand['action'], enabled?: boolean) {
+    if (standaloneBlockFor(action) || running.current || !standalone.status) return
+    const confirmation = modal?.kind === 'standalone' && modal.action === action ? modal : null
+    let request: StandaloneCommand
+    if (action === 'chooseCore' || action === 'restart') {
+      if (!state) return
+      request = { action, expectedRevision: state.revision }
+    } else if (action === 'setTray') {
+      if (enabled === undefined) return
+      request = { action, enabled }
+    } else request = { action }
+    if (action === 'restart' || action === 'stop' || action === 'forgetCore') {
+      if (!standalone.status.configured || !confirmation || confirmation.consumed) return
+      if (action === 'restart' && (confirmation.expectedRevision !== state?.revision || confirmation.interrupts !== mayInterrupt(standalone.status))) {
+        setActionError('独立状态或草稿已变化，请关闭对话框并重新确认。'); return
+      }
+      setModal({ ...confirmation, consumed: true })
+    }
+    const label = action === 'chooseCore' ? '等待内核选择及信任确认' : action === 'restart' ? (confirmation?.interrupts ? '重启独立内核' : '启动独立内核') : action === 'stop' ? '停止独立内核' : action === 'forgetCore' ? '撤销内核信任' : '保存托盘设置'
+    standalone.beforeCommand()
+    setCommandPending(action)
+    if (action === 'setTray') setTrayFeedback(null)
+    void run(label, () => adapter.manageStandalone(request), {
+      onError: error => {
+        if (action === 'setTray') setTrayFeedback(trayFeedbackFromError(error))
+        else setActionError(error ? standaloneError(error) : '独立操作的返回结果不可用。请刷新状态后再操作。')
+      },
+      settled: value => {
+        standalone.afterCommand(value, action); setCommandPending(null)
+        if (!value) return
+        if (request.action === 'setTray') setTrayFeedback(trayFeedbackFromStatus(value, request.enabled))
+        if (confirmation) close()
+        if (!value.issue && action === 'forgetCore' && !value.configured) setNotice('已撤销内核信任。已保存的端口绑定仍保留。')
+      },
+    })
+  }
+  function clearOutcome(id: string) { setUpdates(previous => { const next = new Map(previous); next.delete(id); return next }) }
+  function saveSubscription(request: Omit<SaveSubscriptionRequest, 'expectedRevision'>, fromDialog = false) {
+    if (busy || !state || (request.url && downloadBlocked)) return
+    const previous = state.sources.find(source => source.id === request.id)
+    void run(request.id ? '保存订阅' : '添加订阅', () => adapter.saveSubscription({ ...request, expectedRevision: state.revision }), { after: value => {
+      const saved = request.id ? value.sources.find(source => source.id === request.id)
+        : value.sources.find(source => !state.sources.some(existing => existing.id === source.id))
+      if (!saved || value.revision < state.revision || (!request.id && value.revision === state.revision)) throw new Error('Unexpected subscription save result')
+      publish(value)
+      if (fromDialog) close()
+      if (request.url && (!previous || previous.lastReadAt !== saved.lastReadAt)) {
+        clearOutcome(saved.id)
+        const skipped = saved.skippedCount ?? 0
+        setNotice(`订阅已保存，节点目录已更新；${skipped ? `已跳过 ${skipped} 项；` : ''}运行配置未变。`)
+      } else if (value.revision === state.revision) setNotice('订阅未更改。')
+      else if (request.subscriptionName !== undefined && request.autoUpdateMinutes === undefined) setNotice('已保存订阅名称。')
+      else setNotice('已保存订阅设置。')
+    } })
+  }
+  function updateSubscriptions(source?: SourceDto) {
+    if (subscriptionsBusy || downloadBlocked || !state) return
+    const ids = source ? [source.id] : state.sources.map(item => item.id)
+    if (!ids.length) return
+    void run(source ? '更新订阅' : '更新全部订阅', () => adapter.updateSubscriptions({ expectedRevision: state.revision, ...(source ? { id: source.id } : {}) }), {
+      after: ({ state: nextState, results }) => {
+        publish(nextState)
+        const sourcesById = new Map(nextState.sources.map(item => [item.id, item]))
+        setUpdates(previous => {
+          const next = new Map(previous)
+          for (const result of results) {
+            const updated = sourcesById.get(result.id)
+            if (updated) next.set(result.id, { ...result, lastReadAt: updated.lastReadAt })
+          }
+          return next
+        })
+        const successes = results.filter(result => result.ok)
+        const partial = successes.filter(result => (sourcesById.get(result.id)?.skippedCount ?? 0) > 0).length
+        const failed = results.length - successes.length
+        setNotice(`订阅更新完成：成功 ${successes.length} 项，失败 ${failed} 项。${partial ? `其中 ${partial} 项跳过了部分条目。` : ''}${failed ? '失败项已保留上次成功的数据。' : ''}${successes.length ? '运行配置不变。' : ''}`)
+      },
+    })
+  }
+
+  return <div className="app-shell">
+    <a className="skip-link" href="#main-content" onClick={event => {
+      // The trusted renderer IPC document URL must remain unchanged.
+      event.preventDefault(); main.current?.focus({ preventScroll: true }); main.current?.scrollIntoView({ block: 'start', inline: 'nearest' })
+    }}>跳到主要内容</a>
+    <aside className="app-sidebar">
+      <div className="brand"><img className="brand-mark" src={aliasmodeIcon} alt="" /><div>AliasMode<span>PORT MANAGER</span></div></div>
+      <div className="workspace-label"><span className="workspace-dot" />本地工作空间<span className="demo-mini">{synthetic ? 'DEMO' : 'DESKTOP'}</span></div>
+      <nav aria-label="主导航"><p className="section-label">工作空间</p>
+        {navigation.map(({ id, title, icon: Icon }) => <button key={id} className={`nav-button ${page === id ? 'active' : ''}`} aria-label={title} title={title} aria-current={page === id ? 'page' : undefined}
+          onClick={() => navigate(id)}><Icon size={18} aria-hidden="true" />{title}{id === 'ports' && <span className="nav-count">{state?.portBindings.length ?? '—'}</span>}</button>)}
+      </nav>
+      <div className="sidebar-foot">
+        <div className="isolation-note"><ShieldCheck size={17} aria-hidden="true" /><div><strong>{synthetic ? '安全的合成预览' : '本地草稿 · 固定绑定'}</strong><p>{synthetic ? '仅内存 · 不发送请求' : '保存不切换运行中端口'}<br />{synthetic ? '不会启动内核或创建托盘' : '已信任的内核随 Manager 启停'}</p></div></div>
+        {synthetic && onScenarioChange && <label className="scenario-control">演示场景<select value={scenario} onChange={event => onScenarioChange(event.target.value as DemoScenario)}><option value="normal">端口与异常示例</option><option value="empty">空数据</option><option value="loading">持续加载</option><option value="error">可重试错误</option><option value="large">10,000 节点</option></select></label>}
+        <div className="theme-switch" role="group" aria-label="外观主题">{([{ value: 'light', title: '浅色', icon: Sun }, { value: 'dark', title: '深色', icon: Moon }, { value: 'system', title: '跟随系统', icon: Monitor }] as const).map(({ value, title, icon: Icon }) => <button key={value} aria-label={title} aria-pressed={theme === value} onClick={() => setTheme(value)}><Icon size={15} aria-hidden="true" /></button>)}<span>AliasMode · {synthetic ? '预览' : '本地'}</span></div>
+      </div>
+    </aside>
+    <div className="main-shell">
+      <header className="topbar"><div>工作空间 <span>/</span> <strong>{currentPage.title}</strong></div><span className="demo-badge">{synthetic ? <FlaskConical size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}{synthetic ? '合成数据 · 交互预览' : '桌面 · 独立运行'}</span></header>
+      <main id="main-content" ref={main} tabIndex={-1}>
+        {page === 'ports' && <PortHeading disabled={busy} reason={busy ? busyReason : undefined} onAdd={button => open({ kind: 'binding' }, button)} />}
+        {page === 'ports' && <StandaloneRuntime {...standalone} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} hasBindings={!!state?.portBindings.some(binding => binding.nodeId !== null)} onSettings={() => navigate('settings')} onConfirm={openStandalone} />}
+        {page === 'subscriptions' && <SubscriptionHeading busy={subscriptionsBusy || downloadBlocked} hasSources={!!state?.sources.length} onAdd={button => open({ kind: 'subscription' }, button)} onUpdate={() => updateSubscriptions()} />}
+        {page === 'settings' && <section className="page-heading"><div><div className="eyebrow">PREFERENCES</div><h1>设置<span className="title-dot">.</span></h1><p>管理可信内核与本机窗口行为。</p></div></section>}
+        {operation && operation !== pingAction && (commandPending !== 'setTray' || page !== 'settings') && !modal && <div className="operation-progress context-note" role="status"><Loader2 aria-hidden="true" size={15} className="spin" />正在{operation}…</div>}
+        {modal?.kind !== 'picker' && <div role="status" aria-atomic="true" className={globalPingSummary ? 'context-note ping-summary' : 'sr-only'}>{globalPingSummary}</div>}
+        {notice && <div className="context-note notice" role="status"><Check size={15} aria-hidden="true" />{notice}</div>}
+        {actionError && !modal && <div className="inline-error" role="alert">{actionError}</div>}
+        {loadError ? <div className={state ? 'inline-error' : 'state-card'} role="alert"><CircleAlert aria-hidden="true" size={state ? 16 : 30} /><h2>{state ? '正在显示旧记录' : '暂时无法载入'}</h2><p>{loadError}</p><button className="button subtle" disabled={!!operation} onClick={reload}>重新载入工作空间</button></div> : !state ? <section className="loading-state" aria-label="正在载入工作空间" aria-busy="true"><div role="status"><Loader2 className="spin" size={17} aria-hidden="true" />正在载入工作空间…</div>{[0, 1, 2, 3].map(index => <div className="skeleton" key={index} />)}</section> : null}
+        {state && stale && !loadError && <div className="context-note">工作空间可能已变化。 <button className="button subtle" disabled={!!operation} onClick={reload}>重新载入工作空间</button></div>}
+        {state && page === 'ports' && <Ports state={state} runtime={standalone.display.status} synthetic={synthetic} busy={busy} busyReason={busyReason} ping={ping}
+          onAdd={button => open({ kind: 'binding' }, button)} onEdit={(binding, button) => open({ kind: 'binding', binding }, button)} onDelete={(binding, button) => open({ kind: 'delete', binding }, button)} onPicker={(binding, button) => open({ kind: 'picker', binding }, button)} />}
+        {state && page === 'nodes' && <Nodes state={state} ping={ping} onSubscriptions={() => navigate('subscriptions')} />}
+        {state && page === 'subscriptions' && <>
+          <QuickSubscriptionForm disabled={subscriptionsBusy || downloadBlocked} downloadBlocked={downloadBlocked} onSave={saveSubscription} />
+          <SubscriptionRouteSummary route={subscriptionRoute} target={routeTarget} busy={subscriptionsBusy} onEdit={button => open({ kind: 'subscriptionRoute' }, button)} />
+          <Subscriptions sources={state.sources} unavailable={unavailableBySource} busy={subscriptionsBusy} downloadBlocked={downloadBlocked} manualOnlyRoute={manualOnlyRoute} outcomes={updates} onAdd={button => open({ kind: 'subscription' }, button)}
+            onEdit={(source, button) => open({ kind: 'subscription', source }, button)} onDelete={(source, button) => open({ kind: 'deleteSubscription', source }, button)} onUpdate={updateSubscriptions} />
+        </>}
+        {page === 'settings' && <StandaloneSettings {...standalone} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} trayPending={commandPending === 'setTray'} trayFeedback={trayFeedback}
+          onForget={button => openStandalone('forgetCore', button)} onCommand={command => manageStandalone(command.action, command.action === 'setTray' ? command.enabled : undefined)} />}
+      </main>
+    </div>
+    {state && <NodePicker binding={modal?.kind === 'picker' ? modal.binding : null} nodes={state.nodes} sources={state.sources} synthetic={synthetic} busy={!!operation} blocked={busy} ping={ping} error={actionError}
+      onClose={close} onRestoreFocus={restoreFocus} onSelect={nodeId => {
+        if (modal?.kind !== 'picker' || busy) return
+        const binding = modal.binding
+        if (!state.nodes.some(node => node.id === nodeId && !assignmentBlocker(node))) return
+        void run('保存节点绑定', () => adapter.selectNode({ expectedRevision: state.revision, bindingId: binding.id, nodeId }), { after: value => { publish(value); close(); setNotice(`端口 ${binding.port} 的草稿已保存；运行配置未变。`) } })
+      }} />}
+    {state && modal?.kind === 'binding' && <BindingForm binding={modal.binding} state={state} error={actionError} busy={!!operation} disabled={busy} onClose={close} onRestoreFocus={restoreFocus}
+      onSave={binding => { void run('保存草稿端口', () => adapter.saveBinding({ expectedRevision: state.revision, binding }), { after: value => { publish(value); close(); setNotice(`端口 ${binding.port} 的草稿已保存；运行配置未变。`) } }) }} />}
+    {state && modal?.kind === 'subscriptionRoute' && <SubscriptionRouteForm route={subscriptionRoute} directory={state} busy={!!operation} disabled={busy} error={actionError} onClose={close} onRestoreFocus={restoreFocus}
+      onReload={stale ? () => { close(); reload() } : undefined} onSave={route => {
+        void run('保存下载方式', () => adapter.setSubscriptionRoute({ expectedRevision: state.revision, route }), { after: value => {
+          if (value.revision <= state.revision || !sameSubscriptionRoute(value.subscriptionRoute ?? directSubscriptionRoute, route)) throw new Error('Unexpected subscription route result')
+          publish(value); close(); setNotice('已保存订阅下载方式。')
+        } })
+      }} />}
+    {state && modal?.kind === 'subscription' && <SubscriptionForm source={modal.source} busy={!!operation} disabled={busy} downloadBlocked={downloadBlocked} manualOnlyRoute={manualOnlyRoute} error={actionError} onClose={close} onRestoreFocus={restoreFocus}
+      onReload={stale ? () => { close(); reload() } : undefined} onSave={request => saveSubscription(request, true)} />}
+    {state && modal?.kind === 'deleteSubscription' && <Modal title={`删除订阅「${modal.source.subscriptionName}」？`} description="此操作删除订阅及其草稿节点；仍有端口绑定时不会删除。" onClose={close} onRestoreFocus={restoreFocus} locked={!!operation}>
+      <ModalBody pending={!!operation} error={actionError}>{routeTarget?.source?.id === modal.source.id && <p className="warning-text">删除后，已选的订阅下载节点将不可用。你需要重新选择下载方式。</p>}</ModalBody><footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>取消</button><button className="button primary" disabled={busy} onClick={() => {
+        const id = modal.source.id
+        void run('删除订阅', () => adapter.deleteSubscription({ expectedRevision: state.revision, id }), { after: value => { publish(value); clearOutcome(id); close(); setNotice('已删除订阅；运行配置未变。') } })
+      }}>确认删除订阅</button></footer></Modal>}
+    {state && modal?.kind === 'delete' && <Modal title={`删除端口 ${modal.binding.port}？`} description="只删除端口草稿；监听配置将在重启后更新。" onClose={close} onRestoreFocus={restoreFocus} locked={!!operation}>
+      <ModalBody pending={!!operation} error={actionError}>{modal.binding.draftTarget && <p>草稿目标：{modal.binding.draftTarget.nodeName}</p>}</ModalBody><footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>取消</button><button className="button primary" disabled={busy} onClick={() => {
+        const { id, port } = modal.binding
+        void run('删除草稿端口', () => adapter.deleteBinding({ expectedRevision: state.revision, bindingId: id }), { after: value => { publish(value); close(); setNotice(`已删除草稿端口 ${port}；运行配置未变。`) } })
+      }}>确认删除草稿</button></footer></Modal>}
+    {modal?.kind === 'standalone' && (() => {
+      const details = standaloneConfirmation(modal.action, modal.interrupts)
+      return <Modal title={details.title} description={details.description} onClose={close} onRestoreFocus={restoreFocus} locked={!!operation}>
+        <ModalBody pending={!!operation} error={actionError}>{synthetic && <p>仅模拟操作，不会启动内核或改变真实监听。</p>}</ModalBody>
+        <footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>{modal.consumed ? '关闭' : '取消'}</button><button className="button primary" disabled={!!standaloneBlockFor(modal.action) || !standalone.status?.configured || modal.consumed} onClick={() => manageStandalone(modal.action)}>{details.confirm}</button></footer>
+      </Modal>
+    })()}
+  </div>
+}
+
+function BindingForm({ binding, state, error, busy, disabled, onClose, onRestoreFocus, onSave }: {
+  binding?: BindingDto; state: ManagerStateDto; error: string | null; busy: boolean; disabled: boolean
+  onClose: () => void; onRestoreFocus: () => void; onSave: (draft: Parameters<RendererAdapter['saveBinding']>[0]['binding']) => void
+}) {
+  const [port, setPort] = useState(binding ? String(binding.port) : '')
+  const [label, setLabel] = useState(binding?.label ?? '')
+  const [validation, setValidation] = useState('')
+  const helpId = useId()
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (disabled) return
+    const number = Number(port)
+    if (!/^\d+$/.test(port) || !Number.isInteger(number) || number < 1 || number > 65_535) { setValidation('请输入 1–65535 之间的唯一整数端口。'); return }
+    if (state.portBindings.some(item => item.port === number && item.id !== binding?.id)) { setValidation('此端口已存在，请使用其他端口。'); return }
+    setValidation('')
+    const nextLabel = label.trim()
+    const unchanged = binding && (label === binding.label || (nextLabel !== '' && nextLabel === binding.label.trim()))
+    onSave({ ...(binding ? { id: binding.id } : {}), port: number, ...(!unchanged ? { label: nextLabel } : {}), nodeId: binding?.nodeId ?? null })
+  }
+  return <Modal title={binding ? `编辑端口 ${binding.port}` : '添加一个端口'} description="只修改草稿；不会启动监听或更改运行配置。" onClose={onClose} onRestoreFocus={onRestoreFocus} locked={busy}>
+    <form noValidate onSubmit={submit}><div className="form-fields">
+      <label>端口号<input className="mono" type="number" min="1" max="65535" step="1" required value={port} disabled={disabled} aria-describedby={helpId} aria-invalid={!!validation || undefined} onChange={event => { setPort(event.target.value); setValidation('') }} placeholder="例如 10814" /><small id={helpId}>1–65535 的唯一整数；不会检测真实端口占用。</small></label>
+      <label>端口标签<input maxLength={256} value={label} disabled={disabled} onChange={event => setLabel(event.target.value)} placeholder="例如 日常工作" /></label>
+      <ModalBody pending={busy} error={validation || error} />
+    </div><footer className="dialog-footer"><button className="button subtle" type="button" disabled={busy} onClick={onClose}>取消</button><button className="button primary" type="submit" disabled={disabled || !port}>{binding ? '保存草稿端口' : '添加空端口'}</button></footer></form>
+  </Modal>
+}
+
+export function DesktopUnavailable() {
+  return <main className="entry-gate"><img className="brand-mark" src={aliasmodeIcon} alt="" /><span className="eyebrow">ALIASMODE MANAGER</span><h1>桌面接口不可用</h1><p>请通过 AliasMode Manager 桌面应用打开。<br />当前页面没有连接桌面工作空间，也不会自动载入演示数据。</p></main>
+}

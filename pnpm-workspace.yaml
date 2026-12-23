@@ -1,0 +1,9 @@
+storeDir: .cache/pnpm-store
+cacheDir: .cache/pnpm-cache
+allowBuilds:
+  '@tailwindcss/oxide': true
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+skills:
+  dirs: []

@@ -1,0 +1,29 @@
+# Dependencies, builds, releases and test output
+/node_modules/
+/out/
+/dist/
+/release/
+/coverage/
+/test-results/
+/playwright-report/
+*.tsbuildinfo
+*.log
+
+# Local diagnostics and project tooling
+/.runtime/
+/.cache/
+/.validation/
+/.context/
+/.mcode-flow/
+/.codegraph/
+
+# Local configuration and credentials
+/.npmrc
+.env
+.env.*
+!.env.example
+
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json
