@@ -33,6 +33,8 @@ describe('independent node Ping', () => {
     expect(port(10812).getByRole('button', { name: /^Ping/ })).toBeDisabled()
     button.focus(); await user.keyboard('{Enter}{Enter}')
     expect(button).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.getByText(/Ping · 1 个草稿目标：正在测量/)).toBeVisible()
     expect(pingNodes).toHaveBeenCalledExactlyOnceWith({ expectedRevision: 12, nodeIds: [data.nodes[0].id] })
     expect(nav('编辑端口 10808')).toBeDisabled()
     await user.click(nav('节点目录'))

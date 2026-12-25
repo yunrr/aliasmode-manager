@@ -16,11 +16,10 @@ type PingOptions = {
   activePorts: readonly number[]
   signal: AbortSignal
   read: (signal: AbortSignal) => Promise<AppState>
-  confirm: (count: number, signal: AbortSignal) => Promise<boolean>
 }
 
 export class PingFailure extends Error {
-  constructor(readonly fault: 'cancelled' | 'stale') { super(fault) }
+  constructor(readonly fault: 'stale') { super(fault) }
 }
 
 type BatchBudget = ReturnType<typeof createCoreBudget>
@@ -73,7 +72,7 @@ export function createStandalonePing(isolated: IsolatedCore) {
   }
 
   return async function run(options: PingOptions): Promise<NodePingBatchDto> {
-    const { nodeIds, signal, read, confirm } = options
+    const { nodeIds, signal, read } = options
     const initial = await read(signal)
     signal.throwIfAborted()
     const nodes = new Map(initial.nodes.map(node => [node.id, node]))
@@ -87,10 +86,8 @@ export function createStandalonePing(isolated: IsolatedCore) {
       return { nodeId, status: 'unavailable', delayMs: null }
     })
     if (!targets.length) return { results }
-    if (await confirm(targets.length, signal) !== true) throw new PingFailure('cancelled')
-    signal.throwIfAborted()
 
-    // One budget after consent, including all config checks and subchunks.
+    // One budget for all config checks and subchunks.
     // Expiry still cannot grant permission to forget a temporary owner.
     const budget = createCoreBudget(signal, TOTAL_MS)
     try {

@@ -28,7 +28,6 @@ export function pingRowLabel(result: PingRow) {
 function pingError(error: SafeError | null) {
   switch (error?.code) {
     case 'CANCELLED': return '已取消 Ping，未采用测量结果。'
-    case 'APPROVAL_UNAVAILABLE': return '无法显示本机确认，请从已打开的窗口重试。'
     case 'REVISION_CONFLICT': return '工作空间已变化，未采用 Ping 结果。请重新载入后再测。'
     case 'BUSY': return 'Manager 正在处理另一项操作，请稍后再测。'
     case 'PORT_CONFLICT': return 'Ping 无法使用自动分配的临时端口。请检查本机临时端口是否可用后重试。'
@@ -74,7 +73,7 @@ export function useNodePing(adapter: RendererAdapter, state: ManagerStateDto | n
       update(message, false, rows => { for (const id of nodeIds) rows.delete(id) }, conflict)
     }
     void run(pingAction, () => {
-      update(`Ping · ${label}：${synthetic ? '正在生成模拟结果' : '等待本机确认或测量完成'}…`, true, rows => {
+      update(`Ping · ${label}：${synthetic ? '正在生成模拟结果' : '正在测量'}…`, true, rows => {
         for (const id of nodeIds) rows.set(id, { status: 'pending' })
       })
       return adapter.pingNodes({ expectedRevision: scope.revision, nodeIds })

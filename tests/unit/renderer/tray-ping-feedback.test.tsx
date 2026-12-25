@@ -174,25 +174,21 @@ async function openBatch() {
 }
 
 describe('desktop batch Ping feedback', () => {
-  it('keeps approval and measurement pending across polls, then shows unbound and bound results', async () => {
+  it('starts measurement on click, keeps it pending across polls, and shows unbound and bound results', async () => {
     const { adapter, data, eligible } = await openBatch()
-    const approval = deferred<void>()
     const measurement = deferred<ApiResult<NodePingBatchDto>>()
-    const startMeasurement = vi.fn(() => measurement.promise)
-    adapter.pingNodes.mockImplementation(() => approval.promise.then(startMeasurement))
+    adapter.pingNodes.mockReturnValueOnce(measurement.promise)
     fireEvent.click(batch())
     expect(batch()).toHaveAttribute('aria-disabled', 'true')
-    const pending = /等待本机确认或测量/
+    const pending = /Ping.*正在测量/
     expect(catalog().getByText(pending)).toBeVisible()
     expect(screen.getAllByText(pending)).toHaveLength(1)
-    expect(startMeasurement).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(adapter.pingNodes).toHaveBeenCalledExactlyOnceWith({ expectedRevision: data.revision, nodeIds: eligible.map(node => node.id) })
     adapter.getStandalone.mockClear().mockResolvedValueOnce({ ok: false, error: safeError('NOT_READY', 'standalone', '') })
     await poll()
     expect(adapter.getStandalone).toHaveBeenCalledTimes(1)
     expect(batch()).toHaveAttribute('aria-disabled', 'true')
-    await act(async () => approval.resolve())
-    expect(startMeasurement).toHaveBeenCalledTimes(1)
     await poll()
     expect(adapter.getStandalone).toHaveBeenCalledTimes(2)
     expect(batch()).toHaveAttribute('aria-disabled', 'true')
@@ -218,7 +214,6 @@ describe('desktop batch Ping feedback', () => {
 
   it.each([
     ['CANCELLED', /已取消/],
-    ['APPROVAL_UNAVAILABLE', /无法.*确认|未能.*确认/],
     ['REVISION_CONFLICT', /已变化|已更新/],
     ['CORE_SEMANTICS_UNVERIFIED', /无法.*(?:内核|Mihomo)|(?:内核|Mihomo).*(?:无法|不支持|不可用)/i],
     ['PORT_CONFLICT', /(?:检查|确认).*临时端口.*重试/],

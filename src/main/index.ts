@@ -120,14 +120,6 @@ async function initializeDesktop(setTray: (enabled: boolean) => boolean, onTrayR
       })
       return response === 1
     }),
-    confirmPing: count => withWindowDialog(false, async ({ window, signal }) => {
-      const { response } = await dialog.showMessageBox(window, {
-        type: 'warning', title: 'AliasMode Manager · 节点测速', message: `确认测量 ${count} 个节点的代理延迟？`,
-        detail: '将使用已信任的临时独立内核实例和本地临时端口，经节点请求固定测试地址 https://www.gstatic.com/generate_204。不会改变正在运行的端口，可能消耗订阅流量。',
-        buttons: ['取消', '开始测速'], defaultId: 0, cancelId: 0, noLink: true, signal,
-      })
-      return response === 1
-    }),
     confirmSubscriptionNode: () => withWindowDialog(false, async ({ window, signal }) => {
       const { response } = await dialog.showMessageBox(window, {
         type: 'warning', title: 'AliasMode Manager · 订阅下载', message: '确认使用已选节点拉取本次订阅？',

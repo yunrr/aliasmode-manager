@@ -59,12 +59,11 @@ function fixture({ running = false, trusted = true, approval = true } = {}) {
   const store = { load: vi.fn(async () => ({ core: trusted ? core : null, closeToTray: false })), save: vi.fn(async () => undefined) }
   const repository = { read: vi.fn<() => Promise<AppState>>(async () => structuredClone(state)) }
   const confirmSubscriptionNode = vi.fn<() => Promise<boolean>>().mockResolvedValue(true)
-  const confirmPing = vi.fn(async () => true)
   const window = new AbortController()
   const caller = new AbortController()
   const controller = createStandaloneController({
     host, store, repository, pickCore: async () => null, confirmTrust: async () => false, setTray: () => true,
-    confirmSubscriptionNode: approval ? confirmSubscriptionNode : undefined, confirmPing, getWindowSignal: () => window.signal,
+    confirmSubscriptionNode: approval ? confirmSubscriptionNode : undefined, getWindowSignal: () => window.signal,
   })
   const request = () => ({ nodeId: selectedId, expectedRevision: state.revision, signal: caller.signal })
   const ping = () => controller.pingNodes({ nodeIds: [selectedId], expectedRevision: state.revision })

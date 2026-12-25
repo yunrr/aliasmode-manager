@@ -723,33 +723,81 @@ it('reports temporary supervision loss through the assembled IPC without committ
   expect(await invoke(IPC_CHANNELS.getStandalone, {})).toMatchObject({ ok: true, value: { phase: 'running', ports: [21001] } })
 })
 
-it('requires window-bound native Ping confirmation and discards late consent after tray close', async () => {
-  mock.preferences = { core, closeToTray: true }
+it('measures a single node directly through trusted desktop IPC without a native dialog', async () => {
+  mock.preferences = { core, closeToTray: false }
   mock.state = seed()
-  mock.inspect.mockResolvedValue(core)
-  const confirmation = deferred<{ response: number }>()
-  mock.showMessageBox.mockReturnValueOnce(confirmation.promise)
+  let alive = true
+  const stop = vi.fn(async () => { alive = false })
+  mock.launch.mockResolvedValueOnce({ alive: () => alive, supervisionLost: new AbortController().signal, stop })
+  mock.probe.mockResolvedValueOnce({ status: 'ok', delayMs: 31 })
   await import('../../../src/main/index.js')
   await ready()
-  expect(mock.launch).not.toHaveBeenCalled()
-  const initial = mock.windows[0]
-  const measuring = invoke(IPC_CHANNELS.pingNodes, ping)
-  await vi.waitFor(() => expect(mock.showMessageBox).toHaveBeenCalledTimes(1))
-  expect(mock.showMessageBox).toHaveBeenCalledWith(initial, expect.objectContaining({
-    message: '确认测量 1 个节点的代理延迟？', buttons: ['取消', '开始测速'], defaultId: 0, cancelId: 0, signal: expect.any(AbortSignal),
-  }))
-  const { signal, detail } = mock.showMessageBox.mock.calls[0][1] as { signal: AbortSignal; detail: string }
-  for (const text of ['https://www.gstatic.com/generate_204', '临时独立内核', '本地临时端口', '可能消耗订阅流量']) expect(detail).toContain(text)
-  expect(detail).not.toContain(core.path)
-  expect(detail).not.toContain(url)
-  initial.close()
-  expect(signal.aborted).toBe(true)
-  mock.events.get('activate')?.()
-  expect(await measuring).toMatchObject(cancelled)
-  confirmation.resolve({ response: 1 })
-  expect(await invoke(IPC_CHANNELS.getState, {})).toMatchObject({ ok: true, value: { revision: 0 } })
-  expect(mock.saveState).not.toHaveBeenCalled()
+  const handler = mock.handlers.get(IPC_CHANNELS.pingNodes)!
+  const { sender, senderFrame } = eventFor(mock.windows[0])
+  const rejected = { ok: false, error: { code: 'INVALID_REQUEST' } }
+  expect(await handler({ sender, senderFrame: { url: senderFrame.url } }, ping)).toMatchObject(rejected)
+  expect(await handler({ sender: { mainFrame: senderFrame }, senderFrame }, ping)).toMatchObject(rejected)
+  senderFrame.url += '#untrusted'
+  expect(await handler({ sender, senderFrame }, ping)).toMatchObject(rejected)
+  senderFrame.url = pathToFileURL(rendererPath).href
+  expect(await invoke(IPC_CHANNELS.pingNodes, { ...ping, port: 21001 })).toMatchObject(rejected)
   expect(mock.launch).not.toHaveBeenCalled()
   expect(mock.probe).not.toHaveBeenCalled()
+
+  expect(await invoke(IPC_CHANNELS.pingNodes, ping)).toEqual({ ok: true, value: { results: [
+    { nodeId: id(2), status: 'ok', delayMs: 31 },
+  ] } })
+  expect(mock.showMessageBox).not.toHaveBeenCalled()
+  expect(mock.showOpenDialog).not.toHaveBeenCalled()
+  expect(mock.launch).toHaveBeenCalledExactlyOnceWith(core, expect.objectContaining({ ports: [expect.any(Number)] }), expect.any(AbortSignal))
+  expect(mock.probe).toHaveBeenCalledExactlyOnceWith(mock.launch.mock.calls[0][1].ports[0], expect.any(AbortSignal))
+  expect(stop).toHaveBeenCalledTimes(1)
+  expect(alive).toBe(false)
+  expect(mock.saveState).not.toHaveBeenCalled()
+})
+
+it('cancels an in-flight Ping on tray close and never returns its late result to the reopened renderer', async () => {
+  mock.preferences = { core, closeToTray: true }
+  mock.state = seed()
+  const late = deferred<{ status: 'ok'; delayMs: number }>()
+  const cleanup = deferred<void>()
+  let alive = true
+  const stop = vi.fn(async () => { await cleanup.promise; alive = false })
+  mock.launch.mockResolvedValueOnce({ alive: () => alive, supervisionLost: new AbortController().signal, stop })
+  mock.probe.mockReturnValueOnce(late.promise)
+  await import('../../../src/main/index.js')
+  await ready()
+  const initial = mock.windows[0]
+  const settled = vi.fn()
+  const measuring = invoke(IPC_CHANNELS.pingNodes, ping).then(reply => { settled(); return reply })
+  try {
+    await vi.waitFor(() => expect(mock.probe).toHaveBeenCalledTimes(1))
+    const signal: AbortSignal = mock.probe.mock.calls[0][1]
+    initial.close()
+    expect(initial.isDestroyed()).toBe(true)
+    expect(signal.aborted).toBe(true)
+    expect(mock.handlers.size).toBe(0)
+    mock.events.get('activate')?.()
+    expect(mock.windows).toHaveLength(2)
+    expect(await invoke(IPC_CHANNELS.pingNodes, ping, initial)).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
+    await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1))
+    expect(settled).not.toHaveBeenCalled()
+    expect(await invoke(IPC_CHANNELS.pingNodes, ping)).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+    cleanup.resolve(undefined)
+    expect(await measuring).toMatchObject(cancelled)
+    expect(alive).toBe(false)
+
+    let reopenedAlive = true
+    const reopenedStop = vi.fn(async () => { reopenedAlive = false })
+    mock.launch.mockResolvedValueOnce({ alive: () => reopenedAlive, supervisionLost: new AbortController().signal, stop: reopenedStop })
+    mock.probe.mockResolvedValueOnce({ status: 'ok', delayMs: 42 })
+    const reopened = invoke(IPC_CHANNELS.pingNodes, ping)
+    late.resolve({ status: 'ok', delayMs: 399 })
+    expect(await reopened).toEqual({ ok: true, value: { results: [{ nodeId: id(2), status: 'ok', delayMs: 42 }] } })
+    expect(reopenedStop).toHaveBeenCalledTimes(1)
+    expect(settled).toHaveBeenCalledTimes(1)
+  } finally { cleanup.resolve(undefined); late.resolve({ status: 'ok', delayMs: 399 }) }
+  expect(mock.showMessageBox).not.toHaveBeenCalled()
+  expect(mock.saveState).not.toHaveBeenCalled()
   expect(mock.quit).not.toHaveBeenCalled()
 })

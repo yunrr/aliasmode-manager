@@ -29,7 +29,6 @@ interface ControllerOptions {
   confirmTrust: (core: TrustedCore) => Promise<boolean>
   setTray: (enabled: boolean) => boolean
   onTrayRestoreSettled?: () => void
-  confirmPing?: (count: number) => Promise<boolean>
   confirmSubscriptionNode?: () => Promise<boolean>
   getWindowSignal?: () => AbortSignal | undefined
 }
@@ -47,7 +46,6 @@ const pingErrors = {
   busy: 'BUSY',
   notReady: 'NOT_READY',
   storage: 'NOT_READY',
-  approval: 'APPROVAL_UNAVAILABLE',
   cancelled: 'CANCELLED',
   stale: 'REVISION_CONFLICT',
   core: 'CORE_SEMANTICS_UNVERIFIED',
@@ -78,7 +76,7 @@ function launchIssue(error: unknown): Issue {
 export function createStandaloneController(options: ControllerOptions): Pick<ManagerApi, 'getStandalone' | 'manageStandalone' | 'pingNodes'> & {
   boot(): Promise<void>; shutdown(): Promise<void>; withSubscriptionNode: WithSubscriptionNode
 } {
-  const { repository, store, host, pickCore, confirmTrust, setTray, confirmPing, confirmSubscriptionNode, getWindowSignal } = options
+  const { repository, store, host, pickCore, confirmTrust, setTray, confirmSubscriptionNode, getWindowSignal } = options
   const isolated = createIsolatedCore(host)
   const ping = createStandalonePing(isolated)
   let preferences: StandalonePreferences | undefined
@@ -448,7 +446,6 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
     if (operation) return deniedPing('busy')
     const core = preferences?.core
     if (!core) return deniedPing('notReady')
-    if (!confirmPing) return deniedPing('approval')
     const { expectedRevision, nodeIds } = parsed.data
     return exclusive<PingResult>(async signal => {
       let window: AbortSignal | undefined
@@ -467,7 +464,6 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
         const value = await ping({
           core, nodeIds, activePorts: supervised?.ports ?? [], signal: lifetime,
           read: current => authorized(current, expectedRevision),
-          confirm: (count, consent) => pick(consent, () => confirmPing(count)),
         })
         lifetime.throwIfAborted()
         return { ok: true, value }
@@ -477,7 +473,6 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
         if (normalSupervision?.aborted) return deniedPing('supervision')
         if (error instanceof PingFailure || error instanceof IsolatedCoreFailure) return deniedPing(error.fault)
         if (error instanceof Blocked && error.code === 'REVISION_CONFLICT') return deniedPing('stale')
-        if (error instanceof Blocked && error.code === 'APPROVAL_UNAVAILABLE') return deniedPing('approval')
         if (error instanceof StorageUnavailable) return deniedPing('storage')
         return deniedPing('startup')
       }

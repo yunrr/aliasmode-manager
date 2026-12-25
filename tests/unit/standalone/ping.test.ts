@@ -34,7 +34,7 @@ function owner() {
   return { exit, lose, handle }
 }
 
-function fixture(count = 1, { running = false, configured = true, approval = true, configCheck = false } = {}) {
+function fixture(count = 1, { running = false, configured = true, configCheck = false } = {}) {
   probe.mockReset().mockResolvedValue(ok)
   const state = createInitialAppState()
   const sourceId = uuid(1)
@@ -61,14 +61,13 @@ function fixture(count = 1, { running = false, configured = true, approval = tru
   }
   const store = { load: vi.fn(async () => ({ core: configured ? core : null, closeToTray: false })), save: vi.fn(async () => undefined) }
   const lifetime = new AbortController()
-  const confirmPing = vi.fn<(count: number) => Promise<boolean>>(async () => true)
   const repository = { read: vi.fn(async () => structuredClone(state)) }
   const controller = createStandaloneController({
     repository, host, store, pickCore: async () => null, confirmTrust: async () => false, setTray: () => true,
-    confirmPing: approval ? confirmPing : undefined, getWindowSignal: () => lifetime.signal,
+    getWindowSignal: () => lifetime.signal,
   })
   const req = (...ids: string[]): PingNodesRequest => ({ expectedRevision: state.revision, nodeIds: ids.length ? ids : state.nodes.map(node => node.id) })
-  return { state, controller, repository, host, normal, temporaries, store, confirmPing, checkPingConfig, lifetime, req }
+  return { state, controller, repository, host, normal, temporaries, store, checkPingConfig, lifetime, req }
 }
 
 describe('independent Ping through the controller and fixed-chain compiler (injected effects)', () => {
@@ -94,7 +93,6 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       { nodeId: bound.id, status: 'timeout', delayMs: null },
     ] } })
     expect(ManagerApiSchemas.pingNodes.response.safeParse(reply).success).toBe(true)
-    expect(f.confirmPing).toHaveBeenCalledExactlyOnceWith(2)
     expect(f.host.launch).toHaveBeenCalledTimes(2)
     const [usedCore, plan] = f.host.launch.mock.calls[1]
     expect(usedCore).toEqual(core)
@@ -109,7 +107,7 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     expect(await f.controller.getStandalone()).toMatchObject({ ok: true, value: { phase: 'running', ports: [ACTIVE_PORT], pendingChanges: true } })
   })
 
-  it('bisects only rejected plans, waits for sibling cleanup, and keeps request order after one consent', async () => {
+  it('bisects only rejected plans, waits for sibling cleanup, and keeps request order', async () => {
     const f = fixture(4, { running: true, configCheck: true })
     await f.controller.boot()
     const [bound, rejected, firstGood, lastGood] = f.state.nodes
@@ -147,7 +145,6 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     }
     expect(f.host.launch).toHaveBeenCalledTimes(3)
     expect(probe).toHaveBeenCalledTimes(3)
-    expect(f.confirmPing).toHaveBeenCalledExactlyOnceWith(4)
     expect(first.handle.alive()).toBe(false)
     expect(f.temporaries[0].handle.alive()).toBe(false)
     expect(f.normal.handle.stop).not.toHaveBeenCalled()
@@ -162,7 +159,6 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       { nodeId: unsupported.id, status: 'unverified', delayMs: null },
       { nodeId: good.id, ...ok },
     ] } })
-    expect(f.confirmPing).toHaveBeenCalledExactlyOnceWith(1)
     expect(f.checkPingConfig).toHaveBeenCalledOnce()
     expect(f.checkPingConfig.mock.calls[0][1].config).not.toContain(unsupported.id)
     expect(f.checkPingConfig.mock.calls[0][1]).toBe(f.host.launch.mock.calls[0][1])
@@ -178,7 +174,6 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       const reply = await f.controller.pingNodes(f.req())
       expect(reply).toMatchObject({ ok: false, error: { code: fault === 'coreChanged' ? 'CORE_SEMANTICS_UNVERIFIED' : 'PING_FAILED' } })
       expect(f.checkPingConfig).toHaveBeenCalledOnce()
-      expect(f.confirmPing).toHaveBeenCalledOnce()
       expect(f.host.launch).not.toHaveBeenCalled()
       expect(probe).not.toHaveBeenCalled()
     },
@@ -240,56 +235,26 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     expect(probe).not.toHaveBeenCalled()
   })
 
-  it('rejects arbitrary input and starts nothing with no trusted core or no confirmation callback', async () => {
-    const fresh = fixture(1, { configured: false })
+  it('rejects arbitrary input and starts nothing without a trusted core', async () => {
+    const fresh = fixture(1, { configured: false, configCheck: true })
     await fresh.controller.boot()
     const input = fresh.req()
     expect(await fresh.controller.pingNodes({ ...input, port: ACTIVE_PORT } as PingNodesRequest)).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
     expect(await fresh.controller.pingNodes(fresh.req(input.nodeIds[0], input.nodeIds[0].toUpperCase()))).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
     expect(await fresh.controller.pingNodes(input)).toMatchObject({ ok: false, error: { code: 'NOT_READY' } })
-    expect(fresh.confirmPing).not.toHaveBeenCalled()
+    expect(fresh.checkPingConfig).not.toHaveBeenCalled()
     expect(fresh.host.launch).not.toHaveBeenCalled()
-    const noApproval = fixture(1, { approval: false })
-    await noApproval.controller.boot()
-    expect(await noApproval.controller.pingNodes(input)).toMatchObject({ ok: false, error: { code: 'APPROVAL_UNAVAILABLE' } })
-    expect(noApproval.host.launch).not.toHaveBeenCalled()
     expect(probe).not.toHaveBeenCalled()
   })
 
-  it('returns an unsupported row without consent or a launcher when nothing can be measured', async () => {
-    const f = fixture()
+  it('returns an unsupported row without checking or launching a core when nothing can be measured', async () => {
+    const f = fixture(1, { configCheck: true })
     f.state.nodes[0].rawMapping['dialer-proxy'] = 'DIRECT'
     await f.controller.boot()
     expect(await f.controller.pingNodes(f.req())).toEqual({ ok: true, value: { results: [
       { nodeId: f.state.nodes[0].id, delayMs: null, status: 'unverified' },
     ] } })
-    expect(f.confirmPing).not.toHaveBeenCalled()
-    expect(f.host.launch).not.toHaveBeenCalled()
-  })
-
-  it.each(['declined', 'failed'] as const)('fails safely when native confirmation is %s', async mode => {
-    const f = fixture()
-    await f.controller.boot()
-    if (mode === 'declined') f.confirmPing.mockResolvedValueOnce(false)
-    else f.confirmPing.mockRejectedValueOnce(new Error('synthetic hidden detail'))
-    const result = await f.controller.pingNodes(f.req())
-    expect(result).toMatchObject({ ok: false, error: { code: mode === 'declined' ? 'CANCELLED' : 'APPROVAL_UNAVAILABLE', stage: 'ping' } })
-    expect(JSON.stringify(result)).not.toContain('hidden detail')
-    expect(f.host.launch).not.toHaveBeenCalled()
-  })
-
-  it.each(['catalog edit', 'window closed'] as const)('does not launch with a late confirmation after %s', async cause => {
-    const f = fixture()
-    await f.controller.boot()
-    const entered = deferred<void>(), dialog = deferred<boolean>()
-    f.confirmPing.mockImplementationOnce(() => { entered.resolve(); return dialog.promise })
-    const request = f.controller.pingNodes(f.req())
-    try {
-      expect(await untilNextTurn(entered.promise)).toBeUndefined()
-      if (cause === 'catalog edit') { f.state.revision++; dialog.resolve(true) }
-      else f.lifetime.abort()
-      expect(await untilNextTurn(request)).toMatchObject({ ok: false, error: { code: cause === 'catalog edit' ? 'REVISION_CONFLICT' : 'CANCELLED' } })
-    } finally { dialog.resolve(true) }
+    expect(f.checkPingConfig).not.toHaveBeenCalled()
     expect(f.host.launch).not.toHaveBeenCalled()
     expect(probe).not.toHaveBeenCalled()
   })
@@ -326,7 +291,6 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     expect(await measuring).toMatchObject({ ok: true, value: { results: f.req().nodeIds.map(nodeId => ({ nodeId, ...ok })) } })
     expect(f.host.launch.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([64, 1])
     expect(peak).toBe(8)
-    expect(f.confirmPing).toHaveBeenCalledExactlyOnceWith(65)
     expect(first.handle.alive()).toBe(false)
     expect(f.temporaries[0].handle.stop).toHaveBeenCalledOnce()
   })
@@ -341,7 +305,6 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     else expect(result).toMatchObject({ ok: true, value: { results: [{ ...ok }] } })
     expect(f.host.launch).toHaveBeenCalledTimes(3)
     expect(new Set(f.host.launch.mock.calls.map(([, plan]) => plan.ports[0])).size).toBe(3)
-    expect(f.confirmPing).toHaveBeenCalledOnce()
     expect(probe).toHaveBeenCalledTimes(exhausted ? 0 : 1)
   })
 
@@ -548,12 +511,11 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       expect(signal).toHaveProperty('aborted', true)
       expect(f.checkPingConfig.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([64, 2])
       expect(f.host.launch).toHaveBeenCalledOnce()
-      expect(f.confirmPing).toHaveBeenCalledExactlyOnceWith(66)
       expect(vi.getTimerCount()).toBe(0)
     } finally { check.resolve('rejected'); clock.mockRestore(); vi.useRealTimers() }
   })
 
-  it('bounds the entire approved batch and releases the core even if a probe never cooperates', async () => {
+  it('bounds the entire batch and releases the core even if a probe never cooperates', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const f = fixture()
     const entered = deferred<void>(), late = deferred<Awaited<ReturnType<PingProbe>>>()

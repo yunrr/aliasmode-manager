@@ -86,7 +86,7 @@ vi.mock('electron', async () => {
       destroy() { this.destroyed = true }
     },
     nativeImage: { createFromPath: host.readImage },
-    Menu: { buildFromTemplate: (menu: unknown) => menu },
+    Menu: { buildFromTemplate: (menu: unknown) => menu, setApplicationMenu: vi.fn() },
     dialog: { showMessageBox: host.dialog, showErrorBox: host.startupError },
     ipcMain: {
       handle(channel: string, handler: Invoke) {
@@ -188,7 +188,6 @@ beforeEach(() => {
   host.launch.mockRejectedValue(new Error(diagnostic))
   host.check.mockResolvedValue('valid')
   host.probe.mockRejectedValue(new Error(diagnostic))
-  host.dialog.mockResolvedValue({ response: 1 })
   Object.defineProperty(process, 'resourcesPath', { configurable: true, value: resourcesPath })
 })
 
@@ -366,11 +365,9 @@ it.each(['tray', 'storage'] as const)('returns the %s action refusal even while 
   expect(normal.alive()).toBe(false)
 })
 
-it('returns ordered unbound Ping results only after consent and confirmed isolated cleanup, despite a prior normal launch failure', async () => {
+it('measures an unbound Ping batch directly and returns ordered results only after isolated cleanup, despite a prior normal launch failure', async () => {
   seedPreferences({ core, closeToTray: false })
   seedBoundPort()
-  const approval = deferred<{ response: number }>()
-  host.dialog.mockReturnValueOnce(approval.promise)
   const temporary = owned()
   const cleanup = deferred<void>()
   temporary.stop.mockImplementationOnce(async () => { await cleanup.promise; temporary.exit() })
@@ -381,15 +378,10 @@ it('returns ordered unbound Ping results only after consent and confirmed isolat
   const settled = vi.fn()
   const reply = invoke('pingNodes', ping).then(result => { settled(); return result })
   try {
-    await vi.waitFor(() => expect(host.dialog).toHaveBeenCalledExactlyOnceWith(host.windows[0], expect.objectContaining({
-      message: '确认测量 2 个节点的代理延迟？', signal: expect.any(AbortSignal),
-    })))
-    expect(host.check).not.toHaveBeenCalled()
-    expect(host.probe).not.toHaveBeenCalled()
-    approval.resolve({ response: 1 })
     await vi.waitFor(() => expect(temporary.stop).toHaveBeenCalledTimes(1))
+    expect(host.probe).toHaveBeenCalledTimes(2)
     expect(settled).not.toHaveBeenCalled()
-  } finally { approval.resolve({ response: 0 }); cleanup.resolve(undefined) }
+  } finally { cleanup.resolve(undefined) }
   expect(await reply).toEqual({ ok: true, value: { results: [
     { nodeId: id(3), status: 'ok', delayMs: 21 }, { nodeId: id(2), status: 'timeout', delayMs: null },
   ] } })
@@ -404,23 +396,22 @@ it('returns ordered unbound Ping results only after consent and confirmed isolat
     ping.nodeIds.map(nodeId => listeners.find(listener => listener.proxy === `am_node_${nodeId}`)?.port),
   )
   expect(host.launch).toHaveBeenCalledTimes(2)
+  expect(temporary.alive()).toBe(false)
+  expect(host.dialog).not.toHaveBeenCalled()
   expect(host.write).not.toHaveBeenCalled()
   expect(host.download).not.toHaveBeenCalled()
 })
 
 it.each([
-  { kind: 'decline', code: 'CANCELLED', dialogs: 1, checks: 0, launches: 0 },
-  { kind: 'approval error', code: 'APPROVAL_UNAVAILABLE', dialogs: 1, checks: 0, launches: 0 },
-  { kind: 'stale', code: 'REVISION_CONFLICT', dialogs: 0, checks: 0, launches: 0 },
-  { kind: 'temporary image changed', code: 'CORE_SEMANTICS_UNVERIFIED', dialogs: 1, checks: 1, launches: 0 },
-  { kind: 'temporary startup', code: 'PING_FAILED', dialogs: 1, checks: 1, launches: 1 },
-  { kind: 'deadline', code: 'PING_FAILED', dialogs: 1, checks: 1, launches: 0 },
-] as const)('returns a safe terminal Ping error ($kind), never a fallback probe', async ({ kind, code, dialogs, checks, launches }) => {
-  seedPreferences({ core, closeToTray: false })
+  { kind: 'untrusted', code: 'NOT_READY', checks: 0, launches: 0 },
+  { kind: 'stale', code: 'REVISION_CONFLICT', checks: 0, launches: 0 },
+  { kind: 'temporary image changed', code: 'CORE_SEMANTICS_UNVERIFIED', checks: 1, launches: 0 },
+  { kind: 'temporary startup', code: 'PING_FAILED', checks: 1, launches: 1 },
+  { kind: 'deadline', code: 'PING_FAILED', checks: 1, launches: 0 },
+] as const)('returns a safe terminal Ping error ($kind), never a fallback probe', async ({ kind, code, checks, launches }) => {
+  seedPreferences({ core: kind === 'untrusted' ? null : core, closeToTray: false })
   await boot()
   const request = kind === 'stale' ? { ...ping, expectedRevision: 1 } : ping
-  if (kind === 'decline') host.dialog.mockResolvedValueOnce({ response: 0 })
-  if (kind === 'approval error') host.dialog.mockRejectedValueOnce(new Error(diagnostic))
   if (kind === 'temporary image changed') host.check.mockRejectedValueOnce(new Error('coreChanged'))
   if (kind === 'deadline') {
     const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
@@ -428,13 +419,26 @@ it.each([
   }
 
   assertPingError(await invoke('pingNodes', request), code)
-  expect(host.dialog).toHaveBeenCalledTimes(dialogs)
+  expect(host.dialog).not.toHaveBeenCalled()
   expect(host.check).toHaveBeenCalledTimes(checks)
   expect(host.launch).toHaveBeenCalledTimes(launches)
   if (kind === 'deadline') expect(host.check.mock.calls[0][2].aborted).toBe(true)
   expect(host.probe).not.toHaveBeenCalled()
   expect(host.download).not.toHaveBeenCalled()
   expect(host.write).not.toHaveBeenCalled()
+})
+
+it('returns only unavailable rows without a dialog or temporary core when no requested node is eligible', async () => {
+  seedPreferences({ core, closeToTray: false })
+  await boot()
+  const request = { ...ping, nodeIds: [id(98), id(99)] }
+  expect(await invoke('pingNodes', request)).toEqual({ ok: true, value: { results: request.nodeIds.map(nodeId => ({
+    nodeId, status: 'unavailable', delayMs: null,
+  })) } })
+  expect(host.dialog).not.toHaveBeenCalled()
+  expect(host.check).not.toHaveBeenCalled()
+  expect(host.launch).not.toHaveBeenCalled()
+  expect(host.probe).not.toHaveBeenCalled()
 })
 
 it('returns per-node failures for conclusive temporary config rejection without launching a probe core', async () => {
@@ -444,7 +448,7 @@ it('returns per-node failures for conclusive temporary config rejection without 
   expect(await invoke('pingNodes', ping)).toEqual({ ok: true, value: { results: ping.nodeIds.map(nodeId => ({
     nodeId, status: 'failed', delayMs: null,
   })) } })
-  expect(host.dialog).toHaveBeenCalledTimes(1)
+  expect(host.dialog).not.toHaveBeenCalled()
   expect(host.check.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([2, 1, 1])
   expect(host.launch).not.toHaveBeenCalled()
   expect(host.probe).not.toHaveBeenCalled()
