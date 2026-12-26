@@ -30,11 +30,11 @@ export function toManagerStateDto(state: AppState): ManagerStateDto {
   return {
     revision: state.revision, sources, nodes,
     ...(state.subscriptionRoute === undefined ? {} : { subscriptionRoute: SubscriptionRouteSchema.parse(state.subscriptionRoute) }),
-    portBindings: state.portBindings.map(({ id, port, label, nodeId }) => {
+    portBindings: state.portBindings.map(({ id, port, label, group, nodeId }) => {
       const node = nodeId === null ? undefined : nodesById.get(nodeId)
       const sourceName = node && sourcesById.get(node.sourceId)
       return {
-        id, port, label: safeDisplayText(label, '标签内容已隐藏'), nodeId,
+        id, port, label: safeDisplayText(label, '标签内容已隐藏'), ...(group === undefined || group === '' ? {} : { group }), nodeId,
         draftTarget: node && sourceName !== undefined ? { nodeId: node.id, nodeName: node.name, sourceName } : null,
       }
     }),

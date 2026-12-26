@@ -6,8 +6,6 @@ import { expect, test, type Locator } from '@playwright/test'
 import { build } from 'vite'
 
 const project = fileURLToPath(new URL('../../', import.meta.url))
-const output = resolve(project, '.runtime/T06')
-const site = resolve(output, 'renderer-site')
 const entryQueries = ['', '?demo=1', '?demo=1&scenario=large', '?demo=1&scenario=empty']
 const asset = /^\/assets\/[\w.-]+\.(css|js)$/
 const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -22,6 +20,7 @@ function allows(url: URL) {
 }
 
 test.beforeAll(async () => {
+  const site = resolve(test.info().project.outputDir, 'renderer-site')
   await build({ mode: 'synthetic-preview', configFile: resolve(project, 'src/renderer/preview.vite.config.ts'), build: { outDir: site, emptyOutDir: true }, logLevel: 'warn' })
   server = createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', origin)
@@ -129,6 +128,43 @@ async function expectNearbyFeedback(trigger: Locator, feedback: Locator) {
   expect(Math.min(note.x + note.width, button.x + button.width) - Math.max(note.x, button.x)).toBeGreaterThan(0)
   expect(await feedback.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true)
 }
+
+test('port groups edit and filter accessibly at desktop and narrow widths', async ({ page }) => {
+  const groupName = `Work  Space ${'x'.repeat(116)}`
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport)
+    await page.goto(`${origin}/?demo=1`)
+    for (const port of [10808, 10809]) {
+      const edit = page.getByRole('button', { name: `编辑端口 ${port}` })
+      await edit.click()
+      const dialog = page.getByRole('dialog')
+      const group = dialog.getByLabel(/^端口分组/)
+      await expect(group).toHaveAccessibleDescription(/选择已有分组或输入新名称/)
+      await group.fill(groupName)
+      await dialog.getByRole('button', { name: '保存草稿端口' }).press('Enter')
+      await expect(edit).toBeFocused()
+    }
+    const groupButton = page.getByRole('button', { name: /^Work\s+Space x{116}，2 个端口$/ })
+    await groupButton.press('Enter')
+    const rows = page.locator('tbody tr[data-port]')
+    await expect(rows).toHaveCount(2)
+    expect(await groupButton.locator('span').innerText()).toBe(groupName)
+    const membership = page.locator('tr[data-port="10808"] .port-group-membership')
+    const membershipText = `分组：${groupName}`
+    expect(await membership.innerText()).toBe(membershipText)
+    await expect(membership).toHaveAttribute('title', membershipText)
+    await expect(membership).toHaveCSS('white-space', 'pre')
+    await expect(membership).toHaveCSS('text-overflow', 'ellipsis')
+    expect(await membership.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true)
+    const positions = await Promise.all([10808, 10809].map(port => page.locator(`tr[data-port="${port}"]`).evaluate(row => row.getBoundingClientRect().top)))
+    expect(positions[0]).not.toBe(positions[1])
+    await page.getByRole('searchbox', { name: '搜索端口或标签' }).fill('no-such-port')
+    await expect(page.getByText('没有匹配的端口')).toBeVisible()
+    await page.getByRole('button', { name: '清除筛选' }).click()
+    await expect(rows).toHaveCount(6)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width)
+  }
+})
 
 test('isolated synthetic Ping remains readable in ports and catalog at desktop and narrow widths', async ({ page }) => {
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
@@ -250,6 +286,7 @@ for (const { width, height, scale } of [{ width: 390, height: 844, scale: 1 }, {
   test.describe(`viewport ${width}x${height}, emulated DPR ${scale}`, () => {
     test.use({ viewport: { width, height }, deviceScaleFactor: scale })
     test('subscription partial updates and write-only entry, plus directory and picker geometry', async ({ page }) => {
+      const output = test.info().project.outputDir
       await page.goto(`${origin}/?demo=1`)
       expect(await page.evaluate(() => devicePixelRatio)).toBe(scale)
       await page.getByRole('button', { name: '订阅管理', exact: true }).click()

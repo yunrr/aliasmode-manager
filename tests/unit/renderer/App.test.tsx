@@ -155,6 +155,110 @@ describe('independent workspace and port drafts', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: '删除端口 12111' })).not.toBeInTheDocument())
   })
 
+  it('filters ports by unique group, composes search and status, and preserves or clears a group from the form', async () => {
+    const state = createDemoState()
+    const [first, second, third] = state.portBindings
+    first.group = 'Work  Space'
+    second.group = 'Work  Space'
+    third.group = 'Work Space'
+    const adapter = createDemoAdapter()
+    vi.spyOn(adapter, 'getState').mockResolvedValue({ ok: true, value: state })
+    const saveBinding = vi.spyOn(adapter, 'saveBinding').mockImplementation(async ({ binding }) => {
+      const current = state.portBindings.find(item => item.id === binding.id)!
+      if (binding.group !== undefined) current.group = binding.group || undefined
+      if (binding.label !== undefined) current.label = binding.label
+      current.port = binding.port
+      state.revision++
+      return { ok: true, value: state }
+    })
+    const user = userEvent.setup()
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    await screen.findByRole('button', { name: /Work\s+Space，2 个端口/ })
+    expect(screen.getAllByRole('button', { name: /Work\s+Space，2 个端口/ })).toHaveLength(1)
+    await user.click(screen.getByRole('button', { name: /Work\s+Space，2 个端口/ }))
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(2)
+    expect(document.querySelector('tbody tr[data-port="10808"]')).toHaveTextContent('分组：Work Space')
+    await user.click(screen.getByRole('button', { name: 'Work Space，1 个端口' }))
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(1)
+    expect(document.querySelector('tbody tr[data-port="10810"]')).toBeInTheDocument()
+    const search = screen.getByRole('searchbox', { name: '搜索端口或标签' })
+    fireEvent.change(search, { target: { value: '  WORK  SPACE  ' } })
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(0)
+    await user.click(screen.getByRole('button', { name: /Work\s+Space，2 个端口/ }))
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(2)
+
+    fireEvent.change(search, { target: { value: '日常浏览 香港' } })
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(1)
+    expect(document.querySelector('tbody tr[data-port="10808"]')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /已绑定/ }))
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(1)
+
+    await user.clear(search)
+    await user.click(nav('编辑端口 10808'))
+    const groupField = dialog().getByRole('combobox', { name: /^端口分组/ })
+    expect(groupField).toHaveValue('Work  Space')
+    expect(groupField).toHaveAttribute('list')
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    expect(saveBinding.mock.calls.at(-1)?.[0].binding).not.toHaveProperty('group')
+
+    await user.click(nav('编辑端口 10808'))
+    await user.clear(dialog().getByRole('combobox', { name: /^端口分组/ }))
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    expect(saveBinding.mock.calls.at(-1)?.[0].binding).toMatchObject({ id: first.id, group: '' })
+    await user.click(screen.getByRole('button', { name: /全部状态/ }))
+    await user.click(screen.getByRole('button', { name: '全部，6 个端口' }))
+    await user.click(screen.getByRole('button', { name: '未分组，4 个端口' }))
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(4)
+    fireEvent.change(search, { target: { value: '日常浏览 香港' } })
+    expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(1)
+    expect(document.querySelector('tbody tr[data-port="10808"]')).toBeInTheDocument()
+  })
+
+  it('disambiguates reserved group names and reports invalid group length on that field only', async () => {
+    const adapter = createDemoAdapter()
+    const user = userEvent.setup()
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    const editFirst = await screen.findByRole('button', { name: '编辑端口 10808' })
+    await user.click(editFirst)
+    const form = dialog()
+    const group = form.getByRole('combobox', { name: /^端口分组/ })
+    await user.clear(group)
+    fireEvent.change(group, { target: { value: 'x'.repeat(129) } })
+    await user.click(form.getByRole('button', { name: '保存草稿端口' }))
+    expect(group).toHaveAttribute('aria-invalid', 'true')
+    expect(form.getByRole('spinbutton')).not.toHaveAttribute('aria-invalid', 'true')
+    expect(form.getByRole('alert')).toHaveTextContent('最多 128 个字符')
+    await user.clear(group)
+    fireEvent.change(group, { target: { value: '全部' } })
+    await user.click(form.getByRole('button', { name: '保存草稿端口' }))
+    expect(await screen.findByRole('button', { name: '分组「全部」，1 个端口' })).toBeInTheDocument()
+
+    await user.click(await screen.findByRole('button', { name: '编辑端口 10809' }))
+    const nextForm = dialog()
+    const nextGroup = nextForm.getByRole('combobox', { name: /^端口分组/ })
+    await user.clear(nextGroup)
+    fireEvent.change(nextGroup, { target: { value: '未分组' } })
+    await user.click(nextForm.getByRole('button', { name: '保存草稿端口' }))
+    expect(await screen.findByRole('button', { name: '分组「未分组」，1 个端口' })).toBeInTheDocument()
+
+    await user.click(nav('编辑端口 10810'))
+    fireEvent.change(dialog().getByRole('combobox', { name: /^端口分组/ }), { target: { value: '分组「全部」' } })
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    const literalGroup = await screen.findByRole('button', { name: '分组「分组「全部」」，1 个端口' })
+    const rows = () => Array.from(document.querySelectorAll('tbody tr[data-port]'), row => row.getAttribute('data-port'))
+    await user.click(screen.getByRole('button', { name: '分组「全部」，1 个端口' }))
+    expect(rows()).toEqual(['10808'])
+    await user.click(literalGroup)
+    expect(rows()).toEqual(['10810'])
+
+    await user.click(nav('编辑端口 10810'))
+    fireEvent.change(dialog().getByRole('combobox', { name: /^端口分组/ }), { target: { value: '全部' } })
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    expect(await screen.findByRole('button', { name: '全部，6 个端口', pressed: true })).toBeInTheDocument()
+    expect(literalGroup).not.toBeInTheDocument()
+    expect(rows()).toHaveLength(6)
+  })
+
   it('selects light, dark and default system theme without storing workspace data', () => {
     render(<ManagerView adapter={createDemoAdapter('loading')} mode="synthetic" />)
     fireEvent.click(nav('深色'))

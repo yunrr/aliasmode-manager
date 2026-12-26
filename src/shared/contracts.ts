@@ -166,10 +166,24 @@ export const BindingTargetDtoSchema = z.strictObject({
   sourceName: PublicSubscriptionNameSchema,
 })
 
+export const BindingGroupSchema = z.string().max(128)
+  .refine((group) => !/[\p{Cc}\p{Bidi_Control}]/u.test(group))
+  .transform((group) => group.trim())
+  .refine((group) => {
+    const relativePathPrefix = /(?:\.{1,2}|~)[\\/]/u
+    const parentSegment = /(?:^|[\\/] *)\.\.(?: *[\\/]|$)/u
+    if (relativePathPrefix.test(group) || parentSegment.test(group)) return false
+
+    const readable = group.replace(/(?<=[^\s\\/]) +\/ +(?=[^\s\\/])/g, ' divider ')
+    const absolutePathPrefix = /(?:^|[^\p{L}\p{M}\p{N}])[\\/]/u
+    return !absolutePathPrefix.test(readable) && safeDisplayText(readable, '') === readable
+  })
+
 export const BindingDtoSchema = z.strictObject({
   id: UUIDSchema,
   port: PortSchema,
   label: LabelSchema.transform((label) => safeDisplayText(label, '标签内容已隐藏')),
+  group: BindingGroupSchema.optional(),
   nodeId: UUIDSchema.nullable(),
   draftTarget: BindingTargetDtoSchema.nullable(),
 })
@@ -222,6 +236,7 @@ export const BindingDraftSchema = z.strictObject({
   id: UUIDSchema.optional(),
   port: PortSchema,
   label: LabelSchema.optional(),
+  group: BindingGroupSchema.optional(),
   nodeId: UUIDSchema.nullable(),
 }).refine(({ id, label }) => id !== undefined || label !== undefined)
 export type BindingDraft = z.infer<typeof BindingDraftSchema>

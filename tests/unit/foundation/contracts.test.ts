@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
-  ManagerApiSchemas, ManagerStateDtoSchema, SafeErrorSchema, StandaloneCommandSchema,
+  BindingGroupSchema, ManagerApiSchemas, ManagerStateDtoSchema, SafeErrorSchema, StandaloneCommandSchema,
   StandaloneStatusSchema, SubscriptionRouteSchema, safeError, type ManagerStateDto,
 } from '../../../src/shared/contracts.js'
 import { IPC_CHANNELS } from '../../../src/shared/ipc-channels.js'
+import { AppStateSchema, createInitialAppState } from '../../../src/shared/state.js'
 
 const sourceId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const nodeId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -49,6 +50,57 @@ describe('shared independent contracts', () => {
     expect(selectNode.request.safeParse({ expectedRevision: 1, bindingId, nodeId, port: 4000 }).success).toBe(false)
     expect(deleteBinding.request.safeParse({ expectedRevision: 1, bindingId }).success).toBe(true)
     expect(deleteBinding.request.safeParse({ expectedRevision: 1, id: bindingId }).success).toBe(false)
+  })
+
+  it('validates and normalizes port groups consistently in requests, v2 state, and DTOs', () => {
+    const request = ManagerApiSchemas.saveBinding.request
+    const save = (group: string) => ({ expectedRevision: 1, binding: { id: bindingId, port: 4000, nodeId: null, group } })
+    const dto = (group: string) => ({ ...state, portBindings: [{ ...binding, group }] })
+    const persisted = (group: string) => ({
+      ...createInitialAppState(),
+      portBindings: [{ id: bindingId, port: 4000, label: '', nodeId: null, group }],
+    })
+
+    for (const [input, expected] of [
+      [' 工作 / 日常 ', '工作 / 日常'], [' Team  A ', 'Team  A'], ['class', 'class'], [' ', ''],
+      [' （工作）  /  日常：备用 ', '（工作）  /  日常：备用'], ['工作/日常', '工作/日常'],
+      [' 工作～常用  +  备用 ', '工作～常用  +  备用'],
+    ] as const) {
+      const parsed = BindingGroupSchema.parse(input)
+      expect(parsed).toBe(expected)
+      expect(BindingGroupSchema.parse(parsed)).toBe(parsed)
+
+      const parsedRequest = request.parse(save(input))
+      expect(parsedRequest).toStrictEqual(save(expected))
+      expect(request.parse(parsedRequest)).toStrictEqual(parsedRequest)
+
+      const parsedState = AppStateSchema.parse(persisted(input))
+      expect(parsedState).toStrictEqual(persisted(expected))
+      expect(AppStateSchema.parse(parsedState)).toStrictEqual(parsedState)
+
+      const parsedDto = ManagerStateDtoSchema.parse(dto(input))
+      expect(parsedDto).toStrictEqual(dto(expected))
+      expect(ManagerStateDtoSchema.parse(parsedDto)).toStrictEqual(parsedDto)
+    }
+
+    for (const invalid of [
+      'https://example.invalid/a', 'C:/private', '\\\\server\\share', ' /leading',
+      './private/config', '~/.ssh/config', ' ../private/config',
+      ' .\\private\\config', ' ..\\private\\config', ' ~\\.ssh\\config',
+      '路径：~/.ssh/config', '（./private/config）', '路径、../private/config', '路径。/private/config',
+      '路径：~\\.ssh\\config', '【.\\private\\config】', '路径—..\\private\\config', '路径；\\private\\config',
+      '路径～~/.ssh/config', '路径～/private/config', '路径＋\\private\\config',
+      '路径~/.ssh/config', '路径./private/config', '路径..\\private\\config',
+      'project/../config', 'project\\..\\config', 'Team / ./private', 'Team / .. / private', 'Team / /private',
+      '工作 / 路径：/private',
+      'A\n / B', '\tTeam', 'Team\u202e', 'token=secret', 'Bearer secret', 'authorization: value',
+      'password=secret', 'line\nbreak', 'x'.repeat(129), ' '.repeat(128) + 'x',
+    ]) {
+      expect(BindingGroupSchema.safeParse(invalid).success).toBe(false)
+      expect(request.safeParse(save(invalid)).success).toBe(false)
+      expect(AppStateSchema.safeParse(persisted(invalid)).success).toBe(false)
+      expect(ManagerStateDtoSchema.safeParse(dto(invalid)).success).toBe(false)
+    }
   })
 
   it('requires a valid HTTPS URL on new subscriptions, but not on rename or update', () => {

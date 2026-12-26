@@ -216,6 +216,20 @@ describe('encrypted state storage', () => {
     await expect(preferences.load()).resolves.toEqual(preference)
   })
 
+  it('round-trips groups in encrypted v2 state while old v2 bindings remain ungrouped', async () => {
+    const { files, crypto, store } = createStore()
+    const legacy = populated()
+    const oldBytes = await crypto.encryptStringAsync(JSON.stringify(legacy))
+    files.data.set(databasePath, oldBytes)
+    const repository = new StateRepository(store)
+    await expect(repository.initialize(createInitialAppState)).resolves.toStrictEqual(legacy)
+    expect(legacy.portBindings[0]).not.toHaveProperty('group')
+    const grouped = { ...legacy.portBindings[0], group: 'Team  A' }
+    await expect(repository.mutate(0, (state) => ({ ...state, portBindings: [grouped] }))).resolves.toMatchObject({ ok: true, value: { revision: 1 } })
+    expect(await new StateRepository(createStore(files, crypto).store).initialize(createInitialAppState)).toMatchObject({ revision: 1, portBindings: [grouped] })
+    expect(toManagerStateDto(await repository.read()).portBindings[0].group).toBe('Team  A')
+  })
+
   it('round-trips new optional metadata with encrypted v2 state and opens old v2 without migration', async () => {
     const { files, crypto, store } = createStore()
     const legacy = populated()

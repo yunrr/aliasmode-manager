@@ -36,11 +36,12 @@ export class BindingService {
       if (binding.id !== undefined && !existing) return failure('NOT_FOUND', true)
       const label = binding.label ?? existing?.label
       if (label === undefined) return failure('INVALID_REQUEST')
+      const nextGroup = binding.group === undefined ? existing?.group : binding.group === '' ? undefined : binding.group
       if (existing && existing.nodeId !== null && binding.nodeId === null) return failure('VALIDATION_FAILED')
       if (!existing && state.portBindings.length >= MAX_BINDINGS) return failure('VALIDATION_FAILED')
       if (state.portBindings.some((entry) => entry.port === binding.port && entry.id !== existing?.id)) return failure('PORT_DUPLICATE')
-      if (existing && existing.port === binding.port && existing.label === label && existing.nodeId === binding.nodeId) return changed(false)
-      const next: PortBinding = { id: existing?.id ?? randomUUID(), port: binding.port, label, nodeId: binding.nodeId }
+      if (existing && existing.port === binding.port && existing.label === label && existing.nodeId === binding.nodeId && existing.group === nextGroup) return changed(false)
+      const next: PortBinding = { id: existing?.id ?? randomUUID(), port: binding.port, label, ...(nextGroup === undefined ? {} : { group: nextGroup }), nodeId: binding.nodeId }
       // A label edit can retain an anomalous reference, but not assign it to a new port.
       if (next.nodeId !== null && (!existing || next.nodeId !== existing.nodeId || next.port !== existing.port)) {
         const valid = checkNewTarget(state, next.nodeId)

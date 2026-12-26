@@ -1,4 +1,4 @@
-import { ManagerApiSchemas, safeDisplayText, safeError, SubscriptionRouteSchema } from '../shared/contracts'
+import { BindingGroupSchema, ManagerApiSchemas, safeDisplayText, safeError, SubscriptionRouteSchema } from '../shared/contracts'
 import type { ApiResult, BindingDto, ManagerStateDto, NodeDto, NodePingResultDto, SafeError, SourceDto, StandaloneStatus, SubscriptionUpdateDto } from '../shared/contracts'
 import type { RendererAdapter } from './adapter'
 import { assignmentBlocker, directSubscriptionRoute, sameSubscriptionRoute, subscriptionRouteTarget } from './model'
@@ -110,14 +110,25 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       if (binding.id && !current) return failure('找不到草稿端口。', 'NOT_FOUND')
       const label = binding.label ?? current?.label
       if (label === undefined) return failure('缺少端口标签。', 'INVALID_REQUEST')
+      let nextGroup = current?.group
+      if (binding.group !== undefined) {
+        const parsedGroup = BindingGroupSchema.safeParse(binding.group)
+        if (!parsedGroup.success) return failure('', 'INVALID_REQUEST')
+        nextGroup = parsedGroup.data === '' ? undefined : parsedGroup.data
+      }
       if (state.portBindings.some(item => item.port === binding.port && item.id !== binding.id)) return failure('端口已存在。', 'PORT_DUPLICATE')
       if (current?.nodeId && !binding.nodeId) return failure('不能清空已有绑定。')
       const node = state.nodes.find(item => item.id === binding.nodeId)
       if (binding.nodeId && binding.nodeId !== current?.nodeId && (!node || assignmentBlocker(node))) return failure('请选择可分配的节点。')
-      if (current && binding.port === current.port && label === current.label && binding.nodeId === current.nodeId) return success(state)
-      const next = { ...binding, id: current?.id ?? uuid(nextId++), label, draftTarget: null }
-      if (current) Object.assign(current, next)
-      else state.portBindings.push(next)
+      if (current && binding.port === current.port && label === current.label && binding.nodeId === current.nodeId && current.group === nextGroup) return success(state)
+      const next = {
+        id: current?.id ?? binding.id ?? uuid(nextId++), port: binding.port, label, nodeId: binding.nodeId, draftTarget: null,
+        ...(nextGroup === undefined ? {} : { group: nextGroup }),
+      }
+      if (current) {
+        Object.assign(current, next)
+        if (nextGroup === undefined) delete current.group
+      } else state.portBindings.push(next)
       return commit()
     },
     async selectNode({ expectedRevision, bindingId, nodeId }) {

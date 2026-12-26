@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Check, CircleAlert, FlaskConical, Layers3, Loader2, Monitor, Moon, Network, Rss, Settings2, ShieldCheck, Sun } from 'lucide-react'
-import type { ApiResult, BindingDto, ManagerStateDto, SaveSubscriptionRequest, SourceDto, StandaloneCommand } from '../shared/contracts'
+import { BindingGroupSchema, type ApiResult, type BindingDto, type ManagerStateDto, type SaveSubscriptionRequest, type SourceDto, type StandaloneCommand } from '../shared/contracts'
 import type { RendererAdapter, RunAction } from './adapter'
 import type { DemoScenario } from './demo'
 import aliasmodeIcon from './assets/aliasmode.svg'
@@ -336,23 +336,32 @@ function BindingForm({ binding, state, error, busy, disabled, onClose, onRestore
 }) {
   const [port, setPort] = useState(binding ? String(binding.port) : '')
   const [label, setLabel] = useState(binding?.label ?? '')
+  const [group, setGroup] = useState(binding?.group ?? '')
   const [validation, setValidation] = useState('')
+  const [invalidField, setInvalidField] = useState<'port' | 'group' | null>(null)
   const helpId = useId()
+  const groupHelpId = useId()
+  const groups = [...new Set(state.portBindings.map(item => item.group).filter((value): value is string => !!value))].sort((a, b) => a.localeCompare(b))
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (disabled) return
     const number = Number(port)
-    if (!/^\d+$/.test(port) || !Number.isInteger(number) || number < 1 || number > 65_535) { setValidation('请输入 1–65535 之间的唯一整数端口。'); return }
-    if (state.portBindings.some(item => item.port === number && item.id !== binding?.id)) { setValidation('此端口已存在，请使用其他端口。'); return }
+    if (!/^\d+$/.test(port) || !Number.isInteger(number) || number < 1 || number > 65_535) { setInvalidField('port'); setValidation('请输入 1–65535 之间的唯一整数端口。'); return }
+    if (state.portBindings.some(item => item.port === number && item.id !== binding?.id)) { setInvalidField('port'); setValidation('此端口已存在，请使用其他端口。'); return }
+    const parsedGroup = BindingGroupSchema.safeParse(group)
+    if (!parsedGroup.success) { setInvalidField('group'); setValidation('分组名最多 128 个字符，且不能包含敏感信息或控制字符。'); return }
+    setInvalidField(null)
     setValidation('')
     const nextLabel = label.trim()
     const unchanged = binding && (label === binding.label || (nextLabel !== '' && nextLabel === binding.label.trim()))
-    onSave({ ...(binding ? { id: binding.id } : {}), port: number, ...(!unchanged ? { label: nextLabel } : {}), nodeId: binding?.nodeId ?? null })
+    const nextGroup = parsedGroup.data
+    onSave({ ...(binding ? { id: binding.id } : {}), port: number, ...(!unchanged ? { label: nextLabel } : {}), ...(nextGroup !== (binding?.group ?? '') ? { group: nextGroup } : {}), nodeId: binding?.nodeId ?? null })
   }
   return <Modal title={binding ? `编辑端口 ${binding.port}` : '添加一个端口'} description="只修改草稿；不会启动监听或更改运行配置。" onClose={onClose} onRestoreFocus={onRestoreFocus} locked={busy}>
     <form noValidate onSubmit={submit}><div className="form-fields">
-      <label>端口号<input className="mono" type="number" min="1" max="65535" step="1" required value={port} disabled={disabled} aria-describedby={helpId} aria-invalid={!!validation || undefined} onChange={event => { setPort(event.target.value); setValidation('') }} placeholder="例如 10814" /><small id={helpId}>1–65535 的唯一整数；不会检测真实端口占用。</small></label>
+      <label>端口号<input className="mono" type="number" min="1" max="65535" step="1" required value={port} disabled={disabled} aria-describedby={helpId} aria-invalid={invalidField === 'port' || undefined} onChange={event => { setPort(event.target.value); setValidation(''); setInvalidField(null) }} placeholder="例如 10814" /><small id={helpId}>1–65535 的唯一整数；不会检测真实端口占用。</small></label>
       <label>端口标签<input maxLength={256} value={label} disabled={disabled} onChange={event => setLabel(event.target.value)} placeholder="例如 日常工作" /></label>
+      <label>端口分组<input maxLength={128} list={`${groupHelpId}-options`} value={group} disabled={disabled} aria-describedby={groupHelpId} aria-invalid={invalidField === 'group' || undefined} onChange={event => { setGroup(event.target.value); setValidation(''); setInvalidField(null) }} placeholder="选择已有分组或输入新名称" /><datalist id={`${groupHelpId}-options`}>{groups.map(name => <option key={name} value={name} />)}</datalist><small id={groupHelpId}>选择已有分组或输入新名称；留空则不分组。最多 128 个字符。</small></label>
       <ModalBody pending={busy} error={validation || error} />
     </div><footer className="dialog-footer"><button className="button subtle" type="button" disabled={busy} onClick={onClose}>取消</button><button className="button primary" type="submit" disabled={disabled || !port}>{binding ? '保存草稿端口' : '添加空端口'}</button></footer></form>
   </Modal>

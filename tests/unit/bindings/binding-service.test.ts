@@ -81,6 +81,32 @@ describe('independent binding drafts', () => {
     expect(files.writeAtomic).toHaveBeenCalledTimes(4)
   })
 
+  it('persists groups shared by ports, trims edges, retains omitted groups, and clears without no-op revisions', async () => {
+    const { repository, reopen, files } = await memoryRepository(seed())
+    const service = new BindingService(repository)
+    value(await service.saveBinding({ ...save(71), binding: { ...save(71).binding, group: ' 工作 / 日常 ' } }))
+    const second = value(await service.saveBinding({ ...save(72, null, 1), binding: { ...save(72, null, 1).binding, group: '工作 / 日常' } }))
+    expect(second.portBindings.map(({ group }) => group)).toEqual(['工作 / 日常', '工作 / 日常'])
+    const firstRow = second.portBindings[0]
+    const omitted = value(await service.saveBinding({ expectedRevision: 2, binding: { id: firstRow.id, port: 73, nodeId: firstRow.nodeId } }))
+    expect(omitted.portBindings[0].group).toBe('工作 / 日常')
+    const noOp = value(await service.saveBinding({ expectedRevision: 3, binding: { ...omitted.portBindings[0] } }))
+    expect(noOp.revision).toBe(3)
+    const cleared = value(await service.saveBinding({ expectedRevision: 3, binding: { ...omitted.portBindings[0], group: '' } }))
+    expect(cleared.portBindings[0]).not.toHaveProperty('group')
+    expect(await reopen().read()).toEqual(cleared)
+    expect(files.writeAtomic).toHaveBeenCalledTimes(5)
+  })
+
+  it('rejects unsafe groups before persistence and preserves other fields', async () => {
+    const { repository, files } = await memoryRepository(seed())
+    const service = new BindingService(repository)
+    for (const group of ['https://example.invalid/x', 'D:/private', 'token=synthetic-secret', 'hidden\nvalue']) {
+      expect(await service.saveBinding({ ...save(74), binding: { ...save(74).binding, group } })).toMatchObject(error('INVALID_REQUEST'))
+    }
+    expect(files.writeAtomic).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps an omitted label and the old port when the atomic write fails, then allows a retry', async () => {
     const initial = seed()
     const draft = { id: id(9), port: 56, nodeId: id(2) }
