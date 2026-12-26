@@ -1,5 +1,6 @@
-import { BindingGroupSchema, ManagerApiSchemas, safeDisplayText, safeError, SubscriptionRouteSchema } from '../shared/contracts'
-import type { ApiResult, BindingDto, ManagerStateDto, NodeDto, NodePingResultDto, SafeError, SourceDto, StandaloneStatus, SubscriptionUpdateDto } from '../shared/contracts'
+import { ManagerApiSchemas, PublicBindingDescriptionSchema, safeDisplayText, safeError, SubscriptionRouteSchema } from '../shared/contracts'
+import type { ApiResult, BindingApplyDto, BindingDto, ManagerStateDto, NodeDto, NodePingResultDto, SafeError, SourceDto, StandaloneStatus, SubscriptionUpdateDto } from '../shared/contracts'
+import { moveBindingOrder } from '../shared/binding-order'
 import type { RendererAdapter } from './adapter'
 import { assignmentBlocker, directSubscriptionRoute, sameSubscriptionRoute, subscriptionRouteTarget } from './model'
 
@@ -57,7 +58,14 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
   const success = <T,>(value: T): ApiResult<T> => ({ ok: true, value: structuredClone(value) })
   const failure = (message: string, code: SafeError['code'] = 'VALIDATION_FAILED', stage: SafeError['stage'] = 'validation') => ({ ok: false as const, error: safeError(code, stage, message, code === 'REVISION_CONFLICT') })
   const conflict = () => failure('草稿版本已变化，请重新载入。', 'REVISION_CONFLICT')
-  function commit() { state.revision++; recount(state); return success(state) }
+  function publicState(): ManagerStateDto {
+    return { ...state, portBindings: state.portBindings.map(({ label, description, ...binding }) => ({
+      ...binding, label: safeDisplayText(label, '标签内容已隐藏'),
+      ...(description ? { description: PublicBindingDescriptionSchema.parse(description) } : {}),
+    })) }
+  }
+  function persist() { state.revision++; recount(state) }
+  function commit() { persist(); return success(publicState()) }
   let standalone: StandaloneStatus = { configured: false, closeToTray: false, phase: 'unconfigured', ports: [], pendingChanges: false, issue: null }
   let runningBindings: string | null = null
   const generations = new Map<string, number>()
@@ -67,7 +75,7 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
   const bound = () => state.portBindings.filter(binding => binding.nodeId !== null)
   function bindingKey() {
     const nodes = new Map(state.nodes.map(node => [node.id, node]))
-    return JSON.stringify(bound().map(({ port, nodeId }) => {
+    return JSON.stringify(bound().sort((a, b) => a.port - b.port).map(({ port, nodeId }) => {
       const sourceId = nodeId && nodes.get(nodeId)?.sourceId
       return [port, nodeId, sourceId ? generations.get(sourceId) ?? 0 : 0]
     }))
@@ -86,11 +94,31 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
     standalone = { ...standalone, phase: 'running', issue: null, ports: bindings.map(binding => binding.port) }
   }
 
+  function commitBinding(listenerChanged: boolean) {
+    persist()
+    const saved = publicState()
+    if (!listenerChanged) return success(saved)
+    function apply(): BindingApplyDto {
+      if (!standalone.configured) return { outcome: 'unconfigured', issue: null }
+      if (standalone.phase === 'stopped') return { outcome: 'stopped', issue: null }
+      if (bound().some(binding => {
+        const node = state.nodes.find(item => item.id === binding.nodeId)
+        return !node || !!assignmentBlocker(node)
+      })) {
+        standalone = { ...standalone, phase: runningBindings === null ? 'error' : 'running', issue: 'notFixed' }
+        return { outcome: 'failed', issue: 'notFixed' }
+      }
+      simulateStart()
+      return { outcome: 'applied', issue: null }
+    }
+    return success({ ...saved, bindingApply: apply() })
+  }
+
   return {
     async getState() {
       if (scenario === 'loading') return new Promise(() => {})
       if (scenario === 'error' && firstRead) { firstRead = false; return failure('模拟读取失败，请重试。', 'NOT_READY') }
-      return success(state)
+      return success(publicState())
     },
     async getStandalone() { return standaloneResult() },
     async manageStandalone(request) {
@@ -104,45 +132,56 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       }
       return standaloneResult()
     },
-    async saveBinding({ expectedRevision, binding }) {
+    async saveBinding(request) {
+      const parsed = ManagerApiSchemas.saveBinding.request.safeParse(request)
+      if (!parsed.success) return failure('', 'INVALID_REQUEST')
+      const { expectedRevision, binding } = parsed.data
       if (state.revision !== expectedRevision) return conflict()
-      const current = state.portBindings.find(item => item.id === binding.id)
+      const index = state.portBindings.findIndex(item => item.id === binding.id)
+      const current = state.portBindings[index]
       if (binding.id && !current) return failure('找不到草稿端口。', 'NOT_FOUND')
-      const label = binding.label ?? current?.label
-      if (label === undefined) return failure('缺少端口标签。', 'INVALID_REQUEST')
-      let nextGroup = current?.group
-      if (binding.group !== undefined) {
-        const parsedGroup = BindingGroupSchema.safeParse(binding.group)
-        if (!parsedGroup.success) return failure('', 'INVALID_REQUEST')
-        nextGroup = parsedGroup.data === '' ? undefined : parsedGroup.data
-      }
+      const label = binding.label ?? current?.label ?? ''
+      const description = (binding.description ?? current?.description) || undefined
+      const group = (binding.group ?? current?.group) || undefined
       if (state.portBindings.some(item => item.port === binding.port && item.id !== binding.id)) return failure('端口已存在。', 'PORT_DUPLICATE')
       if (current?.nodeId && !binding.nodeId) return failure('不能清空已有绑定。')
       const node = state.nodes.find(item => item.id === binding.nodeId)
-      if (binding.nodeId && binding.nodeId !== current?.nodeId && (!node || assignmentBlocker(node))) return failure('请选择可分配的节点。')
-      if (current && binding.port === current.port && label === current.label && binding.nodeId === current.nodeId && current.group === nextGroup) return success(state)
+      const listenerChanged = !!binding.nodeId && (binding.nodeId !== current?.nodeId || binding.port !== current.port)
+      if (listenerChanged && (!node || assignmentBlocker(node))) return failure('请选择可分配的节点。')
+      if (current && binding.port === current.port && label === current.label && binding.nodeId === current.nodeId && current.group === group && current.description === description) return success(publicState())
       const next = {
-        id: current?.id ?? binding.id ?? uuid(nextId++), port: binding.port, label, nodeId: binding.nodeId, draftTarget: null,
-        ...(nextGroup === undefined ? {} : { group: nextGroup }),
+        id: current?.id ?? uuid(nextId++), port: binding.port, label, nodeId: binding.nodeId, draftTarget: null,
+        ...(group === undefined ? {} : { group }), ...(description === undefined ? {} : { description }),
       }
-      if (current) {
-        Object.assign(current, next)
-        if (nextGroup === undefined) delete current.group
-      } else state.portBindings.push(next)
-      return commit()
+      if (current) state.portBindings[index] = next
+      else state.portBindings.push(next)
+      return commitBinding(listenerChanged)
     },
     async selectNode({ expectedRevision, bindingId, nodeId }) {
       if (state.revision !== expectedRevision) return conflict()
       const binding = state.portBindings.find(item => item.id === bindingId)
       const node = state.nodes.find(item => item.id === nodeId)
       if (!binding || !node || assignmentBlocker(node)) return failure('请选择可分配的节点。')
+      if (binding.nodeId === node.id) return success(publicState())
       binding.nodeId = node.id
-      return commit()
+      return commitBinding(true)
     },
     async deleteBinding({ expectedRevision, bindingId }) {
       if (state.revision !== expectedRevision) return conflict()
-      if (!state.portBindings.some(binding => binding.id === bindingId)) return failure('找不到草稿端口。', 'NOT_FOUND')
+      const binding = state.portBindings.find(binding => binding.id === bindingId)
+      if (!binding) return failure('找不到草稿端口。', 'NOT_FOUND')
       state.portBindings = state.portBindings.filter(binding => binding.id !== bindingId)
+      return commitBinding(binding.nodeId !== null)
+    },
+    async moveBinding(request) {
+      const parsed = ManagerApiSchemas.moveBinding.request.safeParse(request)
+      if (!parsed.success) return failure('', 'INVALID_REQUEST')
+      const { expectedRevision, bindingId, anchorId, position } = parsed.data
+      if (state.revision !== expectedRevision) return conflict()
+      const reordered = moveBindingOrder(state.portBindings, bindingId, anchorId, position)
+      if (!reordered) return failure('找不到草稿端口。', 'NOT_FOUND')
+      if (reordered === state.portBindings) return success(publicState())
+      state.portBindings = reordered
       return commit()
     },
     async setSubscriptionRoute({ expectedRevision, route }) {
@@ -151,7 +190,7 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       if (!result.success) return failure('', 'INVALID_REQUEST')
       const next = result.data
       if (next.mode === 'node' && !subscriptionRouteTarget(state, next.nodeId).eligible) return blockedNode()
-      if (sameSubscriptionRoute(state.subscriptionRoute ?? directSubscriptionRoute, next)) return success(state)
+      if (sameSubscriptionRoute(state.subscriptionRoute ?? directSubscriptionRoute, next)) return success(publicState())
       state.subscriptionRoute = next
       return commit()
     },
@@ -171,7 +210,7 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       const displayName = safeDisplayText(name, '订阅名称已隐藏')
       if (source) {
         const interval = autoUpdateMinutes ?? source.autoUpdateMinutes
-        if (url === undefined && source.subscriptionName === displayName && source.autoUpdateMinutes === interval) return success(state)
+        if (url === undefined && source.subscriptionName === displayName && source.autoUpdateMinutes === interval) return success(publicState())
         source.subscriptionName = displayName
         if (interval !== undefined) source.autoUpdateMinutes = interval
         if (url !== undefined) {
@@ -207,8 +246,8 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
         source.lastReadAt = new Date().toISOString(); didRead(source.id)
         return { id: source.id, ok: true, error: null }
       })
-      if (results.some(result => result.ok)) commit()
-      return success({ state, results })
+      if (results.some(result => result.ok)) persist()
+      return success({ state: publicState(), results })
     },
     async pingNodes({ expectedRevision, nodeIds }) {
       if (state.revision !== expectedRevision) return conflict()

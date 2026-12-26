@@ -230,6 +230,28 @@ describe('encrypted state storage', () => {
     expect(toManagerStateDto(await repository.read()).portBindings[0].group).toBe('Team  A')
   })
 
+  it('opens old encrypted v2 bindings without a rewrite and retains optional descriptions on round-trip', async () => {
+    const { files, crypto, store } = createStore()
+    const legacy = populated()
+    const plaintext = JSON.stringify(legacy)
+    expect(AppStateSchema.parse(JSON.parse(plaintext))).toStrictEqual(legacy)
+    files.data.set(databasePath, await crypto.encryptStringAsync(plaintext))
+    const repository = new StateRepository(store)
+    const opened = await repository.initialize(createInitialAppState)
+    expect(opened).toStrictEqual(legacy)
+    expect(opened.portBindings[0]).not.toHaveProperty('description')
+    expect(files.writes).toEqual([])
+    const row = { ...legacy.portBindings[0], description: '  工作 / 日常  ' }
+    for (const invalid of [null, 1, '字'.repeat(1025)]) {
+      const raw = { ...opened, portBindings: [{ ...row, description: invalid }] }
+      expect(AppStateSchema.safeParse(JSON.parse(JSON.stringify(raw))).success).toBe(false)
+    }
+    await expect(repository.mutate(0, (state) => ({ ...state, portBindings: [row] }))).resolves.toMatchObject({ ok: true })
+    const reopened = await new StateRepository(createStore(files, crypto).store).initialize(createInitialAppState)
+    expect(reopened).toStrictEqual({ ...legacy, revision: 1, portBindings: [row] })
+    expect(toManagerStateDto(reopened).portBindings[0].description).toBe(row.description)
+  })
+
   it('round-trips new optional metadata with encrypted v2 state and opens old v2 without migration', async () => {
     const { files, crypto, store } = createStore()
     const legacy = populated()

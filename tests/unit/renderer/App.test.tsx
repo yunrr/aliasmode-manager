@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { ManagerView } from '../../../src/renderer/App'
@@ -109,6 +109,7 @@ describe('independent workspace and port drafts', () => {
     render(<ManagerView adapter={createDemoAdapter()} mode="synthetic" />)
     const open = await screen.findByRole('button', { name: '为端口 10809 选择节点' })
     await user.click(open)
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription('绑定仅保存在内存中，不会启动内核。一个节点可以分配给多个端口。')
     const input = dialog().getByRole('combobox')
     expect(input).toHaveFocus()
     expect(dialog().getByRole('option', { name: /Duplicate/ })).toHaveAttribute('aria-disabled', 'true')
@@ -122,7 +123,7 @@ describe('independent workspace and port drafts', () => {
     await user.type(dialog().getByRole('combobox'), '{ArrowDown}{Enter}')
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     expect(open).toHaveTextContent('Marina 01')
-    expect(screen.getByText('端口 10809 的草稿已保存；运行配置未变。')).toBeVisible()
+    expect(screen.getByText('端口 10809 的节点绑定已保存；尚未配置可信内核，未应用到独立端口。')).toBeVisible()
   })
 
   it('validates empty draft CRUD, preserves existing bindings on metadata edit, and confirms destructive actions', async () => {
@@ -181,7 +182,7 @@ describe('independent workspace and port drafts', () => {
     await user.click(screen.getByRole('button', { name: 'Work Space，1 个端口' }))
     expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(1)
     expect(document.querySelector('tbody tr[data-port="10810"]')).toBeInTheDocument()
-    const search = screen.getByRole('searchbox', { name: '搜索端口或标签' })
+    const search = screen.getByRole('searchbox', { name: '搜索端口、名称或描述' })
     fireEvent.change(search, { target: { value: '  WORK  SPACE  ' } })
     expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(0)
     await user.click(screen.getByRole('button', { name: /Work\s+Space，2 个端口/ }))
@@ -212,6 +213,70 @@ describe('independent workspace and port drafts', () => {
     fireEvent.change(search, { target: { value: '日常浏览 香港' } })
     expect(document.querySelectorAll('tbody tr[data-port]')).toHaveLength(1)
     expect(document.querySelector('tbody tr[data-port="10808"]')).toBeInTheDocument()
+  })
+
+  it('uses only visible sort anchors and preserves global order across intervening filtered ports', async () => {
+    const adapter = createDemoAdapter()
+    const { portBindings: [first, , third], revision } = createDemoState()
+    const group = '日常测试分组'
+    for (const [index, { id, port, nodeId }] of [first, third].entries()) {
+      expect(await adapter.saveBinding({ expectedRevision: revision + index, binding: { id, port, nodeId, group } })).toMatchObject({ ok: true })
+    }
+    const move = vi.spyOn(adapter, 'moveBinding')
+    const user = userEvent.setup()
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    await user.click(await screen.findByRole('button', { name: `${group}，2 个端口` }))
+    await user.click(screen.getByRole('button', { name: /^已绑定/ }))
+    const rows = () => Array.from(document.querySelectorAll('tbody tr[data-port]'), row => row.getAttribute('data-port'))
+    expect(rows()).toStrictEqual(['10808', '10810'])
+    const up = nav('上移端口 10808')
+    expect(up).toHaveAttribute('aria-disabled', 'true')
+    up.focus()
+    await user.keyboard('{Enter}')
+    expect(move).not.toHaveBeenCalled()
+    const down = nav('下移端口 10808')
+    down.focus()
+    await user.keyboard('{Enter}')
+    expect(move).toHaveBeenCalledExactlyOnceWith({ expectedRevision: revision + 2, bindingId: first.id, anchorId: third.id, position: 'after' })
+    await waitFor(() => expect(rows()).toStrictEqual(['10810', '10808']))
+    expect(down).toHaveFocus()
+    expect(down).toHaveAttribute('aria-disabled', 'true')
+    await user.click(nav('全部，6 个端口'))
+    await user.click(screen.getByRole('button', { name: /^全部状态/ }))
+    expect(rows()).toStrictEqual(['10809', '10810', '10808', '10811', '10812', '10813'])
+  })
+
+  it('computes the drop position from the upper or lower half of the hovered row and rejects a no-op', async () => {
+    const adapter = createDemoAdapter()
+    const move = vi.spyOn(adapter, 'moveBinding')
+    const { revision, portBindings: [first, second, third] } = createDemoState()
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    await screen.findByRole('button', { name: '编辑端口 10808' })
+    const row = (port: number) => document.querySelector<HTMLTableRowElement>(`tr[data-port="${port}"]`)!
+    const handle = row(10808).querySelector('.port-drag-handle')!
+    expect(handle).toHaveAttribute('draggable', 'true')
+    const dataTransfer = { setData: vi.fn(), dropEffect: 'none', effectAllowed: 'none' }
+    function point(target: HTMLTableRowElement, clientY: number, hover: boolean) {
+      vi.spyOn(target, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 700, 60))
+      const event = (hover ? createEvent.dragOver : createEvent.drop)(target, { dataTransfer })
+      Object.defineProperty(event, 'clientY', { value: clientY })
+      return fireEvent(target, event)
+    }
+    fireEvent.dragStart(handle, { dataTransfer })
+    expect(point(row(10809), 112, true)).toBe(true)
+    expect(row(10809)).not.toHaveAttribute('data-drop-position')
+    expect(point(row(10809), 112, false)).toBe(true)
+    expect(move).not.toHaveBeenCalled()
+
+    fireEvent.dragStart(handle, { dataTransfer })
+    expect(point(row(10810), 112, true)).toBe(false)
+    expect(row(10810)).toHaveAttribute('data-drop-position', 'before')
+    expect(point(row(10810), 148, true)).toBe(false)
+    expect(row(10810)).toHaveAttribute('data-drop-position', 'after')
+    expect(point(row(10810), 148, false)).toBe(false)
+    expect(move).toHaveBeenCalledExactlyOnceWith({ expectedRevision: revision, bindingId: first.id, anchorId: third.id, position: 'after' })
+    await screen.findByText('端口顺序已保存。')
+    expect(await adapter.getState()).toMatchObject({ ok: true, value: { portBindings: [second, third, first, ...createDemoState().portBindings.slice(3)] } })
   })
 
   it('disambiguates reserved group names and reports invalid group length on that field only', async () => {

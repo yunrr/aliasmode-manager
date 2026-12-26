@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { ArrowRight, Cpu, Loader2, Monitor, RefreshCw, Square } from 'lucide-react'
+import { Cpu, Loader2, Monitor, RefreshCw, Square } from 'lucide-react'
 import type { ApiResult, ManagerStateDto, SafeError, StandaloneCommand, StandaloneStatus } from '../shared/contracts'
 import type { RendererAdapter } from './adapter'
 import './standalone.css'
@@ -61,11 +61,13 @@ export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean,
   type Snapshot = { adapter: RendererAdapter; status: StandaloneStatus | null; error: boolean; ownershipUnconfirmed?: boolean }
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [bindingPhase, setBindingPhase] = useState<'idle' | 'pending' | 'refreshing'>('idle')
+  const bindingPending = bindingPhase === 'pending'
   const generation = useRef(0)
   const flights = useRef(new WeakMap<RendererAdapter, Promise<ApiResult<StandaloneStatus> | null>>())
 
   useEffect(() => {
-    if (!relevant || commandPending) return
+    if (!relevant || commandPending || bindingPending) return
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     async function sample() {
@@ -81,22 +83,32 @@ export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean,
       if (flights.current.get(adapter) === request) flights.current.delete(adapter)
       if (!active || version !== generation.current) return
       setSnapshot({ adapter, status: result?.ok ? result.value : null, error: !result?.ok })
+      setBindingPhase('idle')
       timer = setTimeout(() => { void sample() }, refreshDelay)
     }
     void Promise.resolve().then(() => { if (active) void sample() })
     return () => { active = false; clearTimeout(timer) }
-  }, [adapter, commandPending, refreshKey, relevant, workspace])
+  }, [adapter, bindingPending, commandPending, refreshKey, relevant, workspace])
 
   const current = snapshot?.adapter === adapter ? snapshot : null
   const reported = current?.status ?? null
   const status: RuntimeStatus | null = reported && current?.ownershipUnconfirmed ? { ...reported, ports: [], ownershipUnconfirmed: true } : reported
   const readError = current?.error ?? false
   // Tray changes do not touch the core. Other commands still withdraw listening evidence while pending.
-  const display: StatusDisplay = commandPending && commandPending !== 'setTray' ? { kind: 'pending' }
+  const display: StatusDisplay = bindingPhase !== 'idle' || (commandPending && commandPending !== 'setTray') ? { kind: 'pending' }
     : status && reported ? { kind: 'known', status, reported } : { kind: readError ? 'error' : 'loading' }
   return {
     status, readError, display,
     refresh() { generation.current++; setRefreshKey(key => key + 1) },
+    beforeBindingMutation() {
+      generation.current++
+      setBindingPhase('pending')
+    },
+    afterBindingMutation() {
+      generation.current++
+      setBindingPhase('refreshing')
+      setRefreshKey(key => key + 1)
+    },
     beforeCommand() { generation.current++ },
     afterCommand(status: StandaloneStatus | null, action: StandaloneCommand['action']) {
       generation.current++
@@ -141,7 +153,7 @@ interface RuntimeProps extends ReadState {
   disabledReason: string | null
   unversionedBlock: string | null
   hasBindings: boolean
-  onSettings: () => void
+  trayFeedback: TrayFeedback | null
   onConfirm: (action: StandaloneConfirmation, button: HTMLButtonElement) => void
 }
 
@@ -159,7 +171,7 @@ function StatusNote({ display, synthetic, omitIssue }: { display: StatusDisplay;
       {status?.pendingChanges && <span className="standalone-state is-warning">变更待应用</span>}
     </div>
     {status && status.ports.length > 0 && <p>{synthetic ? '模拟端口' : '已核验本地监听'}：<code>127.0.0.1</code> · {status.ports.length} 个端口。监听不代表外部连通或出口已验证。</p>}
-    {status?.pendingChanges && <p>订阅和绑定的改动不会热切换，须重新启动独立端口才能应用。</p>}
+    {status?.pendingChanges && <p>当前监听仍使用旧配置。可重新启动独立端口来应用待生效的变更。</p>}
     {status?.issue && status.issue !== omitIssue && <p className={status.issue === 'empty' || status.issue === 'cancelled' ? undefined : 'warning-text'}>{standaloneIssues[status.issue]}</p>}
     {unconfirmed && status?.issue !== 'stopFailed' && <p className="warning-text">尚未确认内核已停止；现有连接可能仍在运行。</p>}
     {kind === 'pending' && <p>操作完成前，暂不显示监听状态和端口。</p>}
@@ -167,19 +179,21 @@ function StatusNote({ display, synthetic, omitIssue }: { display: StatusDisplay;
   </div>
 }
 
-export function StandaloneRuntime({ status, readError, display, refresh, synthetic, disabledReason, unversionedBlock, hasBindings, onSettings, onConfirm }: RuntimeProps) {
+export function StandaloneRuntime({ status, readError, display, refresh, synthetic, disabledReason, unversionedBlock, hasBindings, trayFeedback, onConfirm }: RuntimeProps) {
   const id = useId()
   const ports = display.status?.ports
   const interrupt = mayInterrupt(status)
   const starting = status?.phase === 'starting'
   const canStart = hasBindings || interrupt
+  const sameRefusal = display.kind === 'known' && trayFeedback?.kind === 'error' && trayFeedback.reportedStatus === display.reported
+  const omitIssue = status?.issue === 'tray' || sameRefusal ? status?.issue : undefined
   const restartLabel = interrupt ? status?.pendingChanges ? '重启并应用变更' : '重启独立端口' : '启动独立端口'
   const runtimeBlock = disabledReason ?? (starting ? '正在核验启动结果。' : !canStart ? '请先为端口选择节点。' : null)
   return <section className="standalone-runtime" aria-labelledby={id}>
     <div className="standalone-copy">
       <h2 id={id}><Cpu size={17} aria-hidden="true" />独立端口</h2>
       <p>每个端口只走绑定的节点，不接管系统代理，也不会回退直连。</p>
-      <StatusNote display={display} synthetic={synthetic} />
+      <StatusNote display={display} synthetic={synthetic} omitIssue={omitIssue} />
       {synthetic && <p><strong>尚未验证生效</strong> · 仅内存模拟，没有真实监听。</p>}
       {(display.kind === 'pending' || !!ports?.length) && <details className="standalone-port-details" hidden={!ports?.length}>
         {!!ports?.length && <><summary>{synthetic ? '查看模拟端口' : '查看已核验的端口'}</summary><ul>{ports.map(port => <li key={port}><code>{port}</code></li>)}</ul></>}
@@ -190,13 +204,14 @@ export function StandaloneRuntime({ status, readError, display, refresh, synthet
         : status?.configured ? <>
           {interrupt && <button className="button subtle" disabled={!!unversionedBlock} title={unversionedBlock ?? undefined} onClick={event => onConfirm('stop', event.currentTarget)}><Square size={13} aria-hidden="true" />停止本次运行</button>}
           <button className={`button ${interrupt && !status.pendingChanges ? 'subtle' : 'primary'}`} disabled={!!runtimeBlock} title={runtimeBlock ?? undefined} onClick={event => onConfirm('restart', event.currentTarget)}><RefreshCw size={14} aria-hidden="true" />{restartLabel}</button>
-        </> : <button className="button primary" onClick={onSettings}>设置独立内核<ArrowRight size={15} aria-hidden="true" /></button>}
+        </> : display.kind === 'known' ? <p>请在下方选择可信 Mihomo 内核。</p> : null}
       {status?.configured && runtimeBlock && !disabledReason && <p>{runtimeBlock}</p>}
     </div>
   </section>
 }
 
-interface SettingsProps extends ReadState {
+interface SettingsProps {
+  status: RuntimeStatus | null
   synthetic: boolean
   disabledReason: string | null
   unversionedBlock: string | null
@@ -206,15 +221,13 @@ interface SettingsProps extends ReadState {
   onForget: (button: HTMLButtonElement) => void
 }
 
-export function StandaloneSettings({ status, readError, display, refresh, synthetic, disabledReason, unversionedBlock, trayPending, trayFeedback, onCommand, onForget }: SettingsProps) {
+export function StandaloneSettings({ status, synthetic, disabledReason, unversionedBlock, trayPending, trayFeedback, onCommand, onForget }: SettingsProps) {
   const id = useId()
   const feedbackId = `${id}-tray-feedback`
   const blocked = disabledReason ?? (!status ? '独立状态尚不可用。' : status.phase === 'starting' ? '正在核验启动结果。' : null)
   const trayIssue = trayFeedback?.kind === 'error' ? trayFeedback : status?.issue === 'tray' ? { message: standaloneIssues.tray } : null
   const saved = trayFeedback?.kind === 'saved' && trayFeedback.enabled === status?.closeToTray ? trayFeedback : null
   const trayMessage = trayPending ? '正在保存托盘设置…' : trayIssue?.message ?? (saved ? `关闭窗口到托盘：已${saved.enabled ? '开启' : '关闭'}。` : '')
-  const sameRefusal = display.kind === 'known' && trayFeedback?.kind === 'error' && trayFeedback.reportedStatus === display.reported
-  const omitIssue = status?.issue === 'tray' || sameRefusal ? status?.issue : undefined
   return <section className="setting-panel standalone-settings" aria-labelledby={`${id}-heading`}>
     <h2 id={`${id}-heading`}><Cpu size={18} aria-hidden="true" />独立运行与托盘</h2>
     {synthetic && <p className="standalone-demo">仅内存模拟，不会打开文件对话框、启动内核或创建托盘。</p>}
@@ -223,10 +236,8 @@ export function StandaloneSettings({ status, readError, display, refresh, synthe
         <h3>可信 Mihomo 内核</h3>
         <p>仅选择你信任的本机 EXE。确认后允许 Manager 启动此程序并交给它已保存的绑定；文件变更须重新确认。</p>
         <p>配置后随 Manager 启动；退出 Manager 会停止独立内核。不设置开机启动。</p>
-        <StatusNote display={display} synthetic={synthetic} omitIssue={omitIssue} />
       </div>
       <div className="standalone-actions">
-        {readError && <button className="button subtle" onClick={refresh}>刷新独立状态</button>}
         {status?.configured && <button className="button subtle" disabled={!!unversionedBlock} title={unversionedBlock ?? undefined} onClick={event => onForget(event.currentTarget)}>撤销内核信任</button>}
         <button className="button primary" disabled={!!blocked} title={blocked ?? undefined} onClick={() => onCommand({ action: 'chooseCore' })}>{synthetic ? '模拟' : ''}{status?.configured ? '更换内核' : '选择内核'}</button>
       </div>

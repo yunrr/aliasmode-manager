@@ -143,6 +143,30 @@ describe('independent Manager API seam', () => {
     expect(h.loader).toHaveBeenCalledExactlyOnceWith(add.url, expect.any(AbortSignal))
   })
 
+  it('validates and persists relative moves through IPC without an apply receipt or an extra revision for a no-op', async () => {
+    const initial = seed()
+    initial.portBindings = [
+      { id: id(9), nodeId: id(2), port: 21001, label: '甲' },
+      { id: id(10), nodeId: null, port: 21002, label: '乙' },
+      { id: id(11), nodeId: id(3), port: 21003, label: '丙' },
+    ]
+    const h = await setup(initial)
+    const move = { expectedRevision: 0, bindingId: id(11), anchorId: id(9), position: 'before' }
+    expect(await h.invoke('moveBinding', move, event(false))).toMatchObject(denied('INVALID_REQUEST'))
+    expect(await h.invoke('moveBinding', { ...move, position: 'middle' })).toMatchObject(denied('INVALID_REQUEST'))
+    expect(await h.invoke('moveBinding', { ...move, port: 21004 })).toMatchObject(denied('INVALID_REQUEST'))
+    expect(await h.invoke('moveBinding', { ...move, anchorId: id(99) })).toMatchObject(denied('NOT_FOUND'))
+    expect(h.files.writeAtomic).toHaveBeenCalledOnce()
+    const moved = await h.invoke('moveBinding', move)
+    expect(moved).toMatchObject({ ok: true, value: { revision: 1, portBindings: [{ id: id(11) }, { id: id(9) }, { id: id(10) }] } })
+    expect(moved).not.toHaveProperty('value.bindingApply')
+    expect(await h.invoke('moveBinding', move)).toMatchObject(denied('REVISION_CONFLICT'))
+    expect(await h.invoke('moveBinding', { ...move, expectedRevision: 1 })).toEqual(moved)
+    expect((await h.open()).snapshot.portBindings.map(({ id }) => id)).toEqual([id(11), id(9), id(10)])
+    expect(h.files.writeAtomic).toHaveBeenCalledTimes(2)
+    expect(h.standalone.manageStandalone).not.toHaveBeenCalled()
+  })
+
   it('protects an occupied source and an already bound draft, and permits rebind or explicit removal', async () => {
     const initial = seed()
     const bound = { id: id(9), nodeId: id(2), port: 21001, label: '' }

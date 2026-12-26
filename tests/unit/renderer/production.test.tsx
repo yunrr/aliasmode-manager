@@ -154,33 +154,37 @@ describe('desktop entry and independent subscriptions', () => {
     expect(edit()).toHaveLength(1)
   })
 
-  it('omits a masked port label on no-op and port-only edits, but submits relabeling, clearing, and a new draft label', async () => {
+  it('omits masked name and description, submits intentional replacement and clearing, and rejects an oversized description', async () => {
     const state = createDemoState()
     const masked = '标签内容已隐藏'
+    const maskedDescription = '描述内容已隐藏'
     const [binding, ...rest] = state.portBindings
-    const snapshot = (revision: number, port: number, label: string) => ({
-      ...state, revision, portBindings: [{ ...binding, port, label }, ...rest],
+    const snapshot = (revision: number, port: number, label: string, description = maskedDescription) => ({
+      ...state, revision, portBindings: [{ ...binding, port, label, ...(description ? { description } : {}) }, ...rest],
     })
     const initial = snapshot(12, 10808, masked)
-    const retag = '合成标签'
-    const cleared = snapshot(15, 11808, '')
+    const retag = '合成名称'
+    const description = '合成用途说明'
+    const cleared = snapshot(15, 11808, '', '')
     const draft = { port: 11810, label: '', nodeId: null }
     const added = { ...cleared, revision: 16, portBindings: [...cleared.portBindings, { ...draft, id: '00000000-0000-4000-8000-000000000999', draftTarget: null }] }
     const saveBinding = vi.fn<ManagerApi['saveBinding']>()
       .mockResolvedValueOnce(resolveOk(initial))
       .mockResolvedValueOnce(resolveOk(snapshot(13, 11808, masked)))
-      .mockResolvedValueOnce(resolveOk(snapshot(14, 11808, retag)))
+      .mockResolvedValueOnce(resolveOk(snapshot(14, 11808, retag, description)))
       .mockResolvedValueOnce(resolveOk(cleared))
       .mockResolvedValueOnce(resolveOk(added))
     bridge({ getState: async () => resolveOk(initial), saveBinding })
     const user = userEvent.setup()
     render(<RendererEntry />)
     const identity = { id: binding.id, nodeId: binding.nodeId }
-    const labelField = () => dialog().getByLabelText('端口标签')
+    const labelField = () => dialog().getByLabelText('端口名称')
+    const descriptionField = () => dialog().getByRole('textbox', { name: /^端口描述$/ })
     const save = () => user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
 
     await user.click(await screen.findByRole('button', { name: '编辑端口 10808' }))
     expect(labelField()).toHaveValue(masked)
+    expect(descriptionField()).toHaveValue(maskedDescription)
     await save()
     expect(saveBinding.mock.calls[0]?.[0]).toStrictEqual({ expectedRevision: 12, binding: { ...identity, port: 10808 } })
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
@@ -188,21 +192,31 @@ describe('desktop entry and independent subscriptions', () => {
     await user.click(nav('编辑端口 10808'))
     fireEvent.change(dialog().getByRole('spinbutton'), { target: { value: '11808' } })
     fireEvent.change(labelField(), { target: { value: ` ${masked} ` } })
+    fireEvent.change(descriptionField(), { target: { value: ` ${maskedDescription} ` } })
     await save()
     expect(saveBinding.mock.calls[1]?.[0]).toStrictEqual({ expectedRevision: 12, binding: { ...identity, port: 11808 } })
 
     await user.click(await screen.findByRole('button', { name: '编辑端口 11808' }))
     expect(labelField()).toHaveValue(masked)
     fireEvent.change(labelField(), { target: { value: ` ${retag} ` } })
+    fireEvent.change(descriptionField(), { target: { value: 'x'.repeat(1025) } })
     await save()
-    expect(saveBinding).toHaveBeenNthCalledWith(3, { expectedRevision: 13, binding: { ...identity, port: 11808, label: retag } })
+    expect(descriptionField()).toBeInvalid()
+    expect(dialog().getByRole('alert')).toHaveTextContent('端口描述最多 1024 个字符。')
+    expect(saveBinding).toHaveBeenCalledTimes(2)
+    fireEvent.change(descriptionField(), { target: { value: ` ${description} ` } })
+    await save()
+    expect(saveBinding).toHaveBeenNthCalledWith(3, { expectedRevision: 13, binding: { ...identity, port: 11808, label: retag, description } })
     expect(await screen.findByText(retag)).toBeVisible()
+    expect(screen.getByText(description)).toBeVisible()
 
     await user.click(nav('编辑端口 11808'))
     await user.clear(labelField())
+    await user.clear(descriptionField())
     await save()
-    expect(saveBinding).toHaveBeenNthCalledWith(4, { expectedRevision: 14, binding: { ...identity, port: 11808, label: '' } })
+    expect(saveBinding).toHaveBeenNthCalledWith(4, { expectedRevision: 14, binding: { ...identity, port: 11808, label: '', description: '' } })
     expect(await screen.findByText('未命名端口')).toBeVisible()
+    expect(screen.queryByText(description)).not.toBeInTheDocument()
 
     await user.click(nav('添加端口'))
     fireEvent.change(dialog().getByRole('spinbutton'), { target: { value: String(draft.port) } })

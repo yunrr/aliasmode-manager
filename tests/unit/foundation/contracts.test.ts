@@ -24,10 +24,10 @@ const state: ManagerStateDto = { revision: 1, sources: [source], nodes: [node], 
 const success = <T>(value: T) => ({ ok: true, value })
 
 describe('shared independent contracts', () => {
-  it('whitelists exactly eleven methods and their corresponding channels', () => {
+  it('whitelists exactly twelve methods and their corresponding channels', () => {
     const expected = {
       getState: 'manager:get-state', getStandalone: 'manager:get-standalone', manageStandalone: 'manager:manage-standalone',
-      saveBinding: 'manager:save-binding', selectNode: 'manager:select-node', deleteBinding: 'manager:delete-binding',
+      saveBinding: 'manager:save-binding', selectNode: 'manager:select-node', deleteBinding: 'manager:delete-binding', moveBinding: 'manager:move-binding',
       pingNodes: 'manager:ping-nodes', saveSubscription: 'manager:save-subscription',
       deleteSubscription: 'manager:delete-subscription', updateSubscriptions: 'manager:update-subscriptions',
       setSubscriptionRoute: 'manager:set-subscription-route',
@@ -50,6 +50,56 @@ describe('shared independent contracts', () => {
     expect(selectNode.request.safeParse({ expectedRevision: 1, bindingId, nodeId, port: 4000 }).success).toBe(false)
     expect(deleteBinding.request.safeParse({ expectedRevision: 1, bindingId }).success).toBe(true)
     expect(deleteBinding.request.safeParse({ expectedRevision: 1, id: bindingId }).success).toBe(false)
+  })
+
+  it('accepts bounded optional descriptions and redacts sensitive public values', () => {
+    const schema = ManagerApiSchemas.saveBinding.request
+    const draft = { id: bindingId, port: 4001, nodeId: null }
+    const request = (input: unknown) => ({ expectedRevision: 1, binding: input })
+    const dto = (description: unknown) => ({ ...state, portBindings: [{ ...binding, description }] })
+    expect(schema.parse(request(draft))).toStrictEqual(request(draft))
+    for (const [input, expected] of [['  日常  联络  ', '日常  联络'], ['  ', ''], ['字'.repeat(1024), '字'.repeat(1024)]]) {
+      expect(schema.parse(request({ ...draft, description: input }))).toStrictEqual(request({ ...draft, description: expected }))
+    }
+    for (const invalid of [null, 1, '字'.repeat(1025)]) {
+      expect(schema.safeParse(request({ ...draft, description: invalid })).success).toBe(false)
+      expect(ManagerStateDtoSchema.safeParse(dto(invalid)).success).toBe(false)
+    }
+    const safe = dto('  工作  /  日常  ')
+    expect(ManagerStateDtoSchema.parse(safe)).toStrictEqual(safe)
+    for (const sensitive of [
+      url, 'C:/synthetic/private', 'password=synthetic-value', '工作 / 日常：/synthetic/private',
+      '工作 / 日常 ./synthetic', '工作 / ~synthetic/private', '工作 / C:synthetic',
+      '工作 / token=synthetic-value', '工作\t / 日常', '工作 / 日常\n备用', '工作 / 日常\u202e',
+    ]) {
+      expect(ManagerStateDtoSchema.parse(dto(sensitive))).toStrictEqual(dto('描述内容已隐藏'))
+    }
+  })
+
+  it('strictly validates relative move requests and limits apply metadata to binding mutations', () => {
+    const move = ManagerApiSchemas.moveBinding
+    const request = { expectedRevision: 1, bindingId, anchorId: sourceId, position: 'before' }
+    expect(move.request.parse(request)).toStrictEqual(request)
+    expect(move.request.safeParse({ ...request, position: 'after' }).success).toBe(true)
+    for (const invalid of [
+      { ...request, expectedRevision: -1 }, { ...request, anchorId: null }, { ...request, bindingId: 'bad' },
+      { ...request, position: 'middle' }, { ...request, order: [bindingId] },
+    ]) expect(move.request.safeParse(invalid).success).toBe(false)
+    const outcomes = ['applied', 'unconfigured', 'stopped', 'failed'] as const
+    for (const action of ['saveBinding', 'selectNode', 'deleteBinding'] as const) {
+      const { response } = ManagerApiSchemas[action]
+      expect(response.parse(success(state))).toStrictEqual(success(state))
+      for (const outcome of outcomes) {
+        const output = success({ ...state, bindingApply: { outcome, issue: outcome === 'failed' ? 'verifyFailed' : null } })
+        expect(response.parse(output)).toStrictEqual(output)
+        expect(move.response.safeParse(output).success).toBe(false)
+        expect(ManagerApiSchemas.getState.response.safeParse(output).success).toBe(false)
+      }
+      for (const invalid of [
+        undefined, null, { outcome: 'applied' }, { outcome: 'unknown', issue: null },
+        { outcome: 'failed', issue: url }, { outcome: 'failed', issue: 'verifyFailed', detail: url },
+      ]) expect(response.safeParse(success({ ...state, bindingApply: invalid })).success).toBe(false)
+    }
   })
 
   it('validates and normalizes port groups consistently in requests, v2 state, and DTOs', () => {

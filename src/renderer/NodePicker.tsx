@@ -61,7 +61,9 @@ function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, ping
       <header className="dialog-header">
         <div><div className="eyebrow">ASSIGN A NODE {synthetic && <span className="tiny-demo">合成预览</span>}</div>
           <Dialog.Title>为 <span className="mono">{binding.port}</span> 选择节点</Dialog.Title>
-          <Dialog.Description>只修改{synthetic ? '内存' : '本地'}草稿，不改变运行配置。一个节点可以分配给多个端口。</Dialog.Description></div>
+          <Dialog.Description>{synthetic
+            ? '绑定仅保存在内存中，不会启动内核。'
+            : '保存后将根据独立内核的状态应用绑定。若需重启，现有连接会短暂中断；若本次已手动停止，保存不会自动启动内核。'}一个节点可以分配给多个端口。</Dialog.Description></div>
         <Dialog.Close className="icon-button" aria-label="关闭节点选择器" disabled={busy}><X size={19} /></Dialog.Close>
       </header>
       <div className="picker-body">

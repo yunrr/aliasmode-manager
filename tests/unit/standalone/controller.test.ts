@@ -88,6 +88,80 @@ describe('standalone controller (injected effects only)', () => {
     expect(store.save).not.toHaveBeenCalled()
   })
 
+  it('keeps explicit Stop through saves and rejected restart, then re-enables auto-apply after a verified restart', async () => {
+    const { controller, state, original, host } = fixture(restore)
+    const lifetime = new AbortController().signal
+    await controller.boot()
+    expect(value(await controller.manageStandalone(stop)).phase).toBe('stopped')
+    expect(original.handle.alive()).toBe(false)
+    state.portBindings[0].port = 21235
+    state.revision++
+    expect(await controller.applyBindingChanges(1, lifetime)).toEqual({ outcome: 'stopped', issue: null })
+    expect(host.launch).toHaveBeenCalledOnce()
+    expect(host.inspect).toHaveBeenCalledOnce()
+    expect(await controller.manageStandalone({ action: 'restart', expectedRevision: 0 }))
+      .toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    expect(await controller.applyBindingChanges(1, lifetime)).toEqual({ outcome: 'stopped', issue: null })
+    const restarted = owner()
+    host.launch.mockResolvedValueOnce(restarted.handle)
+    expect(value(await controller.manageStandalone({ action: 'restart', expectedRevision: 1 })).ports).toEqual([21235])
+    state.portBindings[0].port = 21236
+    state.revision++
+    host.launch.mockResolvedValueOnce(owner().handle)
+    expect(await controller.applyBindingChanges(2, lifetime)).toEqual({ outcome: 'applied', issue: null })
+    expect(value(await controller.getStandalone()).ports).toEqual([21236])
+    expect(restarted.handle.alive()).toBe(false)
+    await controller.shutdown()
+  })
+
+  it('revalidates persisted trust and revision before changing ownership, without requesting trust', async () => {
+    const { controller, state, original, host, confirmTrust } = fixture(restore)
+    const lifetime = new AbortController().signal
+    await controller.boot()
+    state.portBindings[0].port = 21235
+    state.revision++
+    expect(await controller.applyBindingChanges(-1, lifetime)).toEqual({ outcome: 'failed', issue: 'invalid' })
+    expect(await controller.applyBindingChanges(0, lifetime)).toEqual({ outcome: 'failed', issue: 'busy' })
+    expect(host.inspect).toHaveBeenCalledOnce()
+    host.inspect.mockResolvedValueOnce({ ...trusted, sha256: replacement.sha256 })
+    expect(await controller.applyBindingChanges(1, lifetime)).toEqual({ outcome: 'failed', issue: 'coreChanged' })
+    expect(host.launch).toHaveBeenCalledOnce()
+    expect(confirmTrust).not.toHaveBeenCalled()
+    expect(original.handle.stop).not.toHaveBeenCalled()
+    expect(value(await controller.getStandalone())).toMatchObject({ ports: [21234], pendingChanges: true, issue: 'coreChanged' })
+    await controller.shutdown()
+  })
+
+  it.each([true, false])('requires proven release when the last listener is unassigned (stop succeeds: %s)', async released => {
+    const { controller, state, original, host } = fixture(restore)
+    await controller.boot()
+    state.portBindings[0].nodeId = null
+    state.revision++
+    if (!released) original.handle.stop.mockResolvedValueOnce(undefined) // No exit evidence.
+    expect(await controller.applyBindingChanges(1, new AbortController().signal)).toEqual(
+      released ? { outcome: 'applied', issue: null } : { outcome: 'failed', issue: 'stopFailed' },
+    )
+    expect(original.handle.alive()).toBe(!released)
+    if (!released) {
+      expect(value(await controller.getStandalone())).toMatchObject({ ports: [21234], pendingChanges: true, issue: 'stopFailed' })
+      value(await controller.manageStandalone({ action: 'restart', expectedRevision: 1 }))
+    }
+    expect(value(await controller.getStandalone())).toMatchObject({ phase: 'idle', ports: [], pendingChanges: false })
+    expect(original.handle.alive()).toBe(false)
+    expect(host.launch).toHaveBeenCalledOnce()
+    await controller.shutdown()
+  })
+
+  it('keeps a live owner if its verified fingerprint already matches the saved plan', async () => {
+    const { controller, state, original, host } = fixture(restore)
+    await controller.boot()
+    state.revision++
+    expect(await controller.applyBindingChanges(1, new AbortController().signal)).toEqual({ outcome: 'applied', issue: null })
+    expect(original.handle.stop).not.toHaveBeenCalled()
+    expect(host.launch).toHaveBeenCalledOnce()
+    await controller.shutdown()
+  })
+
   it('only persists explicit trust, without executing when there are no bound ports', async () => {
     const { controller, state, host, confirmTrust, persisted } = fixture()
     state.portBindings[0].nodeId = null

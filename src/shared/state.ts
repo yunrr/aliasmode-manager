@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import {
   DateTimeSchema, MAX_BINDINGS, MAX_NODES, MAX_NODES_PER_SOURCE, MAX_SOURCES, PortSchema,
-  BindingGroupSchema, RevisionSchema, SourceStatusSchema, SubscriptionMetadataFields, SubscriptionNameSchema, SubscriptionRouteSchema, SubscriptionUrlSchema, UUIDSchema,
+  BindingDescriptionSchema, BindingGroupSchema, RevisionSchema, SourceStatusSchema, SubscriptionMetadataFields, SubscriptionNameSchema, SubscriptionRouteSchema, SubscriptionUrlSchema, UUIDSchema,
 } from './contracts.js'
 
 const MAX_VALUE_DEPTH = 64
@@ -62,6 +62,7 @@ const PortBindingSchema = z.strictObject({
   id: UUIDSchema,
   port: PortSchema,
   label: z.string().max(256),
+  description: BindingDescriptionSchema.optional(),
   group: BindingGroupSchema.optional(),
   nodeId: UUIDSchema.nullable(),
 })

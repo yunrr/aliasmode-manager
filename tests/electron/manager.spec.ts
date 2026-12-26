@@ -12,6 +12,7 @@ const runtime = join(root, 'electron')
 const documentUrl = pathToFileURL(join(runtime, 'resources/app/out/renderer/index.html')).href
 const port = 45208 // A synthetic draft value only: never probed, bound, or connected.
 const editedLabel = 'T08 synthetic edited draft'
+const draftDescription = 'T08 synthetic port purpose'
 const emptyWorkspace: ManagerStateDto = { revision: 0, sources: [], nodes: [], portBindings: [] }
 interface IsolationEvidence {
   pathsBeforeReady: boolean; sessionGuard: boolean; safeStorage: boolean; deniedRequests: number
@@ -50,7 +51,7 @@ async function verifyWindow(application: ElectronApplication) {
   expect(page.url() === documentUrl).toBe(true)
   expect(await page.evaluate(() => {
     const api = Reflect.get(window, 'managerApi') as ManagerApi | undefined
-    const allowed = ['deleteBinding', 'deleteSubscription', 'getStandalone', 'getState', 'manageStandalone', 'pingNodes', 'saveBinding', 'saveSubscription', 'selectNode', 'setSubscriptionRoute', 'updateSubscriptions']
+    const allowed = ['deleteBinding', 'deleteSubscription', 'getStandalone', 'getState', 'manageStandalone', 'moveBinding', 'pingNodes', 'saveBinding', 'saveSubscription', 'selectNode', 'setSubscriptionRoute', 'updateSubscriptions']
     return !!api && Object.isFrozen(api) && Object.keys(api).sort().join() === allowed.join() &&
       !Reflect.has(window, 'require') && !Reflect.has(window, 'process') && !Reflect.has(window, 'ipcRenderer')
   })).toBe(true)
@@ -168,7 +169,7 @@ test('desktop security, independent drafts and encrypted restart in a synthetic-
     expect(initial).toEqual(emptyWorkspace)
     await test.step('independent defaults have no startup effects', async () => {
       await page.getByRole('button', { name: '设置', exact: true }).click()
-      await expect(page.getByRole('region', { name: '独立运行与托盘' })).toContainText('未选择内核')
+      await expect(page.getByRole('region', { name: '独立端口' })).toContainText('未选择内核')
       await expect(page.getByRole('switch', { name: '关闭窗口到托盘' })).toHaveAttribute('aria-checked', 'false')
       await page.getByRole('button', { name: '订阅管理', exact: true }).click()
       await expect(page.getByText('添加你的第一条订阅')).toBeVisible()
@@ -181,19 +182,21 @@ test('desktop security, independent drafts and encrypted restart in a synthetic-
       await page.getByRole('button', { name: '添加端口' }).click()
       const dialog = page.getByRole('dialog')
       await dialog.getByRole('spinbutton', { name: /^端口号/ }).fill(String(port))
-      await dialog.getByRole('textbox', { name: '端口标签' }).fill('T08 synthetic initial draft')
+      await dialog.getByRole('textbox', { name: '端口名称' }).fill('T08 synthetic initial draft')
+      await dialog.getByRole('textbox', { name: '端口描述' }).fill(`  ${draftDescription}  `)
       await dialog.getByRole('button', { name: '添加空端口' }).click()
       await expect(dialog).toHaveCount(0)
       const created = await state(page)
       expect(created.portBindings).toHaveLength(1)
       await page.getByRole('button', { name: `编辑端口 ${port}` }).click()
-      await dialog.getByRole('textbox', { name: '端口标签' }).fill(editedLabel)
+      await expect(dialog.getByRole('textbox', { name: '端口描述' })).toHaveValue(draftDescription)
+      await dialog.getByRole('textbox', { name: '端口名称' }).fill(editedLabel)
       await dialog.getByRole('button', { name: '保存草稿端口' }).click()
       await expect(dialog).toHaveCount(0)
       saved = await state(page)
       expect(saved.revision).toBeGreaterThan(created.revision)
       expect(saved).toMatchObject({ sources: [], nodes: [], portBindings: [{
-        id: created.portBindings[0].id, port, label: editedLabel, nodeId: null, draftTarget: null,
+        id: created.portBindings[0].id, port, label: editedLabel, description: draftDescription, nodeId: null, draftTarget: null,
       }] })
     })
     await test.step('invalid subscription is write-only and has no external effect', async () => {
@@ -218,13 +221,15 @@ test('desktop security, independent drafts and encrypted restart in a synthetic-
     expect((await lstat(path)).isFile() && relative(path, await realpath(path)) === '').toBe(true)
     const bytes = await readFile(path)
     expect(bytes.length).toBeGreaterThan(0)
-    expect([editedLabel, '"portBindings"', '"schemaVersion"'].some(value => bytes.includes(Buffer.from(value)))).toBe(false)
+    expect([editedLabel, draftDescription, '"portBindings"', '"schemaVersion"'].some(value => bytes.includes(Buffer.from(value)))).toBe(false)
   })
 
   await withManager('restart and read persisted draft', 'close restarted instance', async (page, application, restored) => {
     await test.step('restarts without subscription updates or core startup', async () => {
       expect(restored).toEqual(saved)
-      await expect(page.getByRole('row').filter({ hasText: editedLabel })).toHaveCount(1)
+      await expect(page.getByRole('row').filter({ hasText: editedLabel })).toContainText(draftDescription)
+      await expect(page.getByRole('region', { name: '独立端口' })).toHaveCount(0)
+      await page.getByRole('button', { name: '设置', exact: true }).click()
       await expect(page.getByRole('region', { name: '独立端口' })).toContainText('未选择内核')
       await isolation(application)
     })

@@ -29,7 +29,7 @@ function mockApi(overrides: Partial<ManagerApi> = {}): ManagerApi {
   return {
     getState: async () => ({ ok: true, value: emptyState }),
     getStandalone: unavailable, manageStandalone: unavailable,
-    saveBinding: unavailable, selectNode: unavailable, deleteBinding: unavailable, pingNodes: unavailable,
+    saveBinding: unavailable, selectNode: unavailable, deleteBinding: unavailable, moveBinding: unavailable, pingNodes: unavailable,
     saveSubscription: unavailable, deleteSubscription: unavailable, updateSubscriptions: unavailable,
     setSubscriptionRoute: unavailable, ...overrides,
   }
@@ -111,6 +111,25 @@ describe('narrow main-process IPC boundary', () => {
     const unsafe = await handler(origin, request)
     expect(unsafe).toMatchObject(internal)
     expect(JSON.stringify(unsafe)).not.toContain('synthetic-private')
+    dispose()
+  })
+
+  it('only dispatches strict move requests from the trusted frame and rejects apply data on move', async () => {
+    const request = { expectedRevision: 0, bindingId: sourceId, anchorId: nodeId, position: 'before' } as const
+    const response = { ok: true as const, value: { ...emptyState, revision: 1 } }
+    const moveBinding = vi.fn<ManagerApi['moveBinding']>().mockResolvedValue(response)
+    const { origin, handlers, dispose } = register(mockApi({ moveBinding }))
+    const move = handlers.get('manager:move-binding')!
+    expect(await move(trustedEvent(), request)).toMatchObject(rejected)
+    for (const invalid of [{ ...request, position: 'swap' }, { ...request, anchorId: undefined }, { ...request, order: [] }]) {
+      expect(await move(origin, invalid)).toMatchObject(rejected)
+    }
+    expect(moveBinding).not.toHaveBeenCalled()
+    expect(await move(origin, request)).toStrictEqual(response)
+    expect(moveBinding).toHaveBeenCalledExactlyOnceWith(request)
+    const unsafe = { ...response.value, bindingApply: { outcome: 'applied', issue: null } }
+    moveBinding.mockResolvedValueOnce({ ...response, value: unsafe })
+    expect(await move(origin, request)).toMatchObject(internal)
     dispose()
   })
 
@@ -201,6 +220,7 @@ describe('narrow main-process IPC boundary', () => {
     const update = { expectedRevision: 3 }
     const deletion = { expectedRevision: 3, id: sourceId }
     const ping = { expectedRevision: 3, nodeIds: [nodeId] }
+    const move = { expectedRevision: 3, bindingId: sourceId, anchorId: nodeId, position: 'after' } as const
     const tray = { action: 'setTray', enabled: true } as const
     const route = { expectedRevision: 3, route: { mode: 'local', protocol: 'http', port: 4001 } } as const
     await api.saveSubscription(subscription)
@@ -211,10 +231,11 @@ describe('narrow main-process IPC boundary', () => {
     await api.getStandalone()
     await api.manageStandalone(tray)
     await api.setSubscriptionRoute(route)
+    await api.moveBinding(move)
     expect(electron.invoke.mock.calls).toEqual([
       ['manager:save-subscription', subscription], ['manager:update-subscriptions', update], ['manager:delete-subscription', deletion],
       ['manager:ping-nodes', ping], ['manager:get-state', {}], ['manager:get-standalone', {}], ['manager:manage-standalone', tray],
-      ['manager:set-subscription-route', route],
+      ['manager:set-subscription-route', route], ['manager:move-binding', move],
     ])
   })
 })

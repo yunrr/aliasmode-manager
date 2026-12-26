@@ -1,4 +1,4 @@
-import { NodeDtoSchema, SourceDtoSchema, SubscriptionRouteSchema, safeDisplayText, type ManagerStateDto, type NodeDto } from '../../shared/contracts.js'
+import { NodeDtoSchema, PublicBindingDescriptionSchema, SourceDtoSchema, SubscriptionRouteSchema, safeDisplayText, type ManagerStateDto, type NodeDto } from '../../shared/contracts.js'
 import type { AppState } from '../../shared/state.js'
 import { createNodeSupport } from '../standalone/compiler.js'
 
@@ -30,11 +30,12 @@ export function toManagerStateDto(state: AppState): ManagerStateDto {
   return {
     revision: state.revision, sources, nodes,
     ...(state.subscriptionRoute === undefined ? {} : { subscriptionRoute: SubscriptionRouteSchema.parse(state.subscriptionRoute) }),
-    portBindings: state.portBindings.map(({ id, port, label, group, nodeId }) => {
+    portBindings: state.portBindings.map(({ id, port, label, description, group, nodeId }) => {
       const node = nodeId === null ? undefined : nodesById.get(nodeId)
       const sourceName = node && sourcesById.get(node.sourceId)
       return {
         id, port, label: safeDisplayText(label, '标签内容已隐藏'), ...(group === undefined || group === '' ? {} : { group }), nodeId,
+        ...(description === undefined || description === '' ? {} : { description: PublicBindingDescriptionSchema.parse(description) }),
         draftTarget: node && sourceName !== undefined ? { nodeId: node.id, nodeName: node.name, sourceName } : null,
       }
     }),

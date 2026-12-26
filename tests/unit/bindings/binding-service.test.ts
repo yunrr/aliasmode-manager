@@ -98,6 +98,57 @@ describe('independent binding drafts', () => {
     expect(files.writeAtomic).toHaveBeenCalledTimes(5)
   })
 
+  it('stores, redacts, preserves and clears descriptions without bumping no-op revisions', async () => {
+    const { repository, reopen, files } = await memoryRepository(seed())
+    const service = new BindingService(repository)
+    const draft = { ...save(76, id(2)).binding, label: '常用', group: '工作' }
+    const secret = 'token=synthetic-description'
+    const created = value(await service.saveBinding({ expectedRevision: 0, binding: { ...draft, description: `  ${secret}  ` } }))
+    const [row] = created.portBindings
+    expect(row).toMatchObject({ ...draft, description: secret })
+    expect(await reopen().read()).toStrictEqual(created)
+    const dto = toManagerStateDto(created)
+    expect(dto.portBindings[0].description).toBe('描述内容已隐藏')
+    expect(JSON.stringify(dto)).not.toContain(secret)
+    const edit = { ...draft, id: row.id }
+    expect(value(await service.saveBinding({ expectedRevision: 1, binding: edit }))).toStrictEqual(created)
+    expect(value(await service.saveBinding({ expectedRevision: 1, binding: { ...edit, description: ` ${secret} ` } }))).toStrictEqual(created)
+    const renamed = value(await service.saveBinding({ expectedRevision: 1, binding: { ...edit, label: '新名称' } }))
+    expect(renamed.portBindings[0]).toMatchObject({ label: '新名称', group: '工作', description: secret })
+    const cleared = value(await service.saveBinding({ expectedRevision: 2, binding: { ...edit, label: '新名称', description: '' } }))
+    expect(cleared.portBindings[0]).not.toHaveProperty('description')
+    expect(toManagerStateDto(cleared).portBindings[0]).not.toHaveProperty('description')
+    expect(await reopen().read()).toStrictEqual(cleared)
+    expect(value(await service.saveBinding({ expectedRevision: 3, binding: { ...edit, label: '新名称', description: ' ' } }))).toStrictEqual(cleared)
+    expect(files.writeAtomic).toHaveBeenCalledTimes(4)
+  })
+
+  it('moves only the dragged item against a full list and skips self, equivalent, stale or missing moves', async () => {
+    const initial = seed()
+    const row = (number: number, group: string) => ({ id: id(number), port: 4000 + number, label: `名称 ${number}`, group, description: `描述 ${number}`, nodeId: id(2) })
+    const a = row(10, '当前组')
+    const b = row(11, '其他组')
+    const c = row(12, '当前组')
+    const d = row(13, '其他组')
+    initial.portBindings = [a, b, c, d]
+    const { repository, reopen, files } = await memoryRepository(initial)
+    const service = new BindingService(repository)
+    const request = { expectedRevision: 0, bindingId: a.id, anchorId: c.id, position: 'after' as const }
+    expect(await service.moveBinding({ ...request, bindingId: id(99) })).toMatchObject(error('NOT_FOUND'))
+    expect(await service.moveBinding({ ...request, anchorId: id(99) })).toMatchObject(error('NOT_FOUND'))
+    expect(value(await service.moveBinding({ ...request, anchorId: a.id }))).toStrictEqual(initial)
+    expect(value(await service.moveBinding({ ...request, anchorId: b.id, position: 'before' }))).toStrictEqual(initial)
+    expect(files.writeAtomic).toHaveBeenCalledTimes(1)
+    const down = value(await service.moveBinding(request))
+    expect(down).toStrictEqual({ ...initial, revision: 1, portBindings: [b, c, a, d] })
+    expect(await service.moveBinding(request)).toMatchObject(error('REVISION_CONFLICT'))
+    expect(value(await service.moveBinding({ ...request, expectedRevision: 1 }))).toStrictEqual(down)
+    const up = value(await service.moveBinding({ ...request, expectedRevision: 1, position: 'before' }))
+    expect(up).toStrictEqual({ ...initial, revision: 2, portBindings: [b, a, c, d] })
+    expect(await reopen().read()).toStrictEqual(up)
+    expect(files.writeAtomic).toHaveBeenCalledTimes(3)
+  })
+
   it('rejects unsafe groups before persistence and preserves other fields', async () => {
     const { repository, files } = await memoryRepository(seed())
     const service = new BindingService(repository)

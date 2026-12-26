@@ -1,8 +1,8 @@
 import type { z } from 'zod'
-import { ManagerApiSchemas, safeError, type ApiResult, type ManagerApi, type SafeError, type SubscriptionUpdateDto } from '../../shared/contracts.js'
+import { BindingApplyDtoSchema, ManagerApiSchemas, safeError, type ApiResult, type BindingMutationDto, type ManagerApi, type SafeError, type SubscriptionUpdateDto } from '../../shared/contracts.js'
 import type { AppState, SourceRecord } from '../../shared/state.js'
 import { CatalogService } from '../catalog/catalog-service.js'
-import type { WithSubscriptionNode } from '../standalone/controller.js'
+import type { ApplyBindingChanges, WithSubscriptionNode } from '../standalone/controller.js'
 import type { StateRepository } from '../storage/state-repository.js'
 import type { SubscriptionLoader, SubscriptionPayload } from '../subscriptions/import.js'
 import { BindingService } from './binding-service.js'
@@ -13,6 +13,7 @@ type Repository = Pick<StateRepository, 'read' | 'mutate'>
 type Lifecycle = { boot(): Promise<void>; shutdown(): Promise<void> }
 type Standalone = Pick<ManagerApi, 'getStandalone' | 'manageStandalone' | 'pingNodes'> & Lifecycle & {
   withSubscriptionNode?: WithSubscriptionNode
+  applyBindingChanges?: ApplyBindingChanges
 }
 interface ManagerApiOptions {
   repository: Repository
@@ -60,6 +61,20 @@ function cancellableLoader(load: SubscriptionLoader): SubscriptionLoader {
   }
 }
 
+// A binding edit cannot change the catalog. Compare only the inputs the
+// compiler consumes for bound listeners; row order and display metadata do
+// not count, even while a catalog refresh has made the plan invalid or stale.
+function listenerBindingsChanged(before: AppState, after: AppState): boolean {
+  const previous = before.portBindings.filter(binding => binding.nodeId !== null)
+  const current = after.portBindings.filter(binding => binding.nodeId !== null)
+  if (previous.length !== current.length) return true
+  const byId = new Map(previous.map(binding => [binding.id, binding]))
+  return current.some(({ id, port, nodeId }) => {
+    const prior = byId.get(id)
+    return !prior || prior.port !== port || prior.nodeId !== nodeId
+  })
+}
+
 function validated<I, O>(
   contract: { request: z.ZodType<I>; response: z.ZodType<ApiResult<O>> },
   work: (request: I) => Promise<ApiResult<O>>,
@@ -80,6 +95,7 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
   api: ManagerApi
 } & Lifecycle {
   const bindings = new BindingService(repository)
+  const applyBindingChanges = standalone.applyBindingChanges?.bind(standalone)
   const catalog = new CatalogService(repository, cancellableLoader(loadSubscription), standalone.withSubscriptionNode?.bind(standalone))
   const scheduler = createSubscriptionScheduler()
   const lifetime = new AbortController()
@@ -130,22 +146,37 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
     }
   }, 'lifetime')
 
+  function mutateBinding<I>(mutate: (request: I) => Promise<ApiResult<AppState>>) {
+    return exclusive(async (request: I, signal): Promise<ApiResult<BindingMutationDto>> => {
+      const before = applyBindingChanges ? await repository.read() : undefined
+      if (signal.aborted) return failure('CANCELLED', 'ipc')
+      const saved = await mutate(request)
+      if (!saved.ok) return saved
+      const state = toManagerStateDto(saved.value)
+      if (!applyBindingChanges || !before || saved.value.revision === before.revision || !listenerBindingsChanged(before, saved.value)) {
+        return { ok: true, value: state }
+      }
+      // The write is durable. Keep the shared slot until the apply settles, and
+      // only let application shutdown (not renderer close) cancel native work.
+      try {
+        const receipt = BindingApplyDtoSchema.safeParse(await applyBindingChanges(saved.value.revision, lifetime.signal))
+        if (receipt.success) return { ok: true, value: { ...state, bindingApply: receipt.data } }
+      } catch { /* do not misreport the committed write or expose native diagnostics */ }
+      return { ok: true, value: { ...state, bindingApply: { outcome: 'failed', issue: 'launchFailed' } } }
+    })
+  }
+
   const getState = validated(ManagerApiSchemas.getState, async () => ({ ok: true, value: toManagerStateDto(await repository.read()) }))
   const getStandalone = validated(ManagerApiSchemas.getStandalone, () => phase === 'open' ? standalone.getStandalone() : Promise.resolve(notReady()))
   const api: ManagerApi = {
     getState: (input: unknown = {}) => getState(input),
     getStandalone: (input: unknown = {}) => getStandalone(input),
     manageStandalone: validated(ManagerApiSchemas.manageStandalone, exclusive(request => standalone.manageStandalone(request))),
-    saveBinding: validated(ManagerApiSchemas.saveBinding, exclusive(async request => {
-      const result = await bindings.saveBinding(request)
-      return result.ok ? { ok: true, value: toManagerStateDto(result.value) } : result
-    })),
-    selectNode: validated(ManagerApiSchemas.selectNode, exclusive(async request => {
-      const result = await bindings.selectNode(request)
-      return result.ok ? { ok: true, value: toManagerStateDto(result.value) } : result
-    })),
-    deleteBinding: validated(ManagerApiSchemas.deleteBinding, exclusive(async request => {
-      const result = await bindings.deleteBinding(request)
+    saveBinding: validated(ManagerApiSchemas.saveBinding, mutateBinding(bindings.saveBinding.bind(bindings))),
+    selectNode: validated(ManagerApiSchemas.selectNode, mutateBinding(bindings.selectNode.bind(bindings))),
+    deleteBinding: validated(ManagerApiSchemas.deleteBinding, mutateBinding(bindings.deleteBinding.bind(bindings))),
+    moveBinding: validated(ManagerApiSchemas.moveBinding, exclusive(async request => {
+      const result = await bindings.moveBinding(request)
       return result.ok ? { ok: true, value: toManagerStateDto(result.value) } : result
     })),
     saveSubscription: validated(ManagerApiSchemas.saveSubscription, exclusive((request, signal) => catalog.saveSubscription(request, signal))),

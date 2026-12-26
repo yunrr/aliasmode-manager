@@ -1,4 +1,4 @@
-import { ManagerApiSchemas, RevisionSchema, safeError, StandaloneCommandSchema, UUIDSchema, type ApiResult, type ManagerApi, type NodePingBatchDto, type SafeError, type StandaloneStatus } from '../../shared/contracts.js'
+import { ManagerApiSchemas, RevisionSchema, safeError, StandaloneCommandSchema, UUIDSchema, type ApiResult, type BindingMutationDto, type ManagerApi, type NodePingBatchDto, type SafeError, type StandaloneStatus } from '../../shared/contracts.js'
 import type { AppState } from '../../shared/state.js'
 import type { AtomicEncryptedStore } from '../storage/atomic-encrypted-store.js'
 import type { StateRepository } from '../storage/state-repository.js'
@@ -10,6 +10,8 @@ import type { CoreHost, OwnedCore, TrustedCore } from './windows.js'
 
 type Issue = NonNullable<StandaloneStatus['issue']>
 type StatusResult = ApiResult<StandaloneStatus>
+type ApplyReceipt = NonNullable<BindingMutationDto['bindingApply']>
+export type ApplyBindingChanges = (expectedRevision: number, lifetime: AbortSignal) => Promise<ApplyReceipt>
 type PingResult = ApiResult<NodePingBatchDto>
 type Owner = { handle: OwnedCore; ports: number[] }
 type Ownership = Owner | 'unknown' | null
@@ -75,6 +77,7 @@ function launchIssue(error: unknown): Issue {
 
 export function createStandaloneController(options: ControllerOptions): Pick<ManagerApi, 'getStandalone' | 'manageStandalone' | 'pingNodes'> & {
   boot(): Promise<void>; shutdown(): Promise<void>; withSubscriptionNode: WithSubscriptionNode
+  applyBindingChanges: ApplyBindingChanges
 } {
   const { repository, store, host, pickCore, confirmTrust, setTray, confirmSubscriptionNode, getWindowSignal } = options
   const isolated = createIsolatedCore(host)
@@ -87,6 +90,7 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
   let owner: Ownership = null
   const statusOwnerWatchers = new Set<(next: Ownership) => void>()
   let appliedFingerprint: string | null = null
+  let manuallyStopped = false
   let operation: { cancel: AbortController; settled: Promise<void> } | undefined
   let bootWork: Promise<void> | undefined
   let quitWork: Promise<void> | undefined
@@ -359,6 +363,7 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
     if (!await stopOwner()) return
     await authorized(signal, revision)
     if (!await save({ ...current, core: confirmed }, signal)) { reportIssue('storage'); return }
+    manuallyStopped = false
     update('idle')
     const state = await authorized(signal, revision)
     const compiled = compileStandalone(state)
@@ -369,21 +374,56 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
     }
   }
 
-  async function restartCore(core: TrustedCore | null, revision: number, signal: AbortSignal): Promise<void> {
+  async function restartCore(core: TrustedCore | null, revision: number, signal: AbortSignal, onlyIfChanged = false): Promise<boolean> {
     if (!core) throw new Blocked('NOT_READY')
     const initial = await authorized(signal, revision)
     const compiled = compileStandalone(initial)
     if (!compiled.ok) {
-      if (compiled.issue !== 'empty') reportIssue(compiled.issue)
-      else if (await stopOwner()) { appliedFingerprint = null; reportIssue('empty') }
-      return
+      if (compiled.issue !== 'empty') { reportIssue(compiled.issue); return false }
+      if (!await stopOwner()) return false
+      await authorized(signal, revision)
+      appliedFingerprint = null
+      reportIssue('empty')
+      return true
     }
     const checked = await inspect(core.path, signal, core)
-    if (!checked) return
+    if (!checked) return false
     await authorized(signal, revision)
-    if (!await stopOwner()) return
+    if (onlyIfChanged && appliedFingerprint === compiled.plan.fingerprint && observeOwner()?.ports.length && issue !== 'stopFailed') {
+      update('running')
+      return true
+    }
+    if (!await stopOwner()) return false
     await authorized(signal, revision)
     await launch(checked, compiled.plan, revision, signal)
+    return phase === 'running' && appliedFingerprint === compiled.plan.fingerprint && !!observeOwner()
+  }
+
+  const applyBindingChanges: ApplyBindingChanges = async (revision, lifetime) => {
+    const failed = (reason: Issue): ApplyReceipt => ({ outcome: 'failed', issue: reason })
+    if (!RevisionSchema.safeParse(revision).success) return failed('invalid')
+    if (exiting || lifetime.aborted) return failed('cancelled')
+    if (operation) return failed('busy')
+    if (!preferences) return failed(issue === 'storage' ? 'storage' : 'busy')
+    const core = preferences.core
+    if (!core) return { outcome: 'unconfigured', issue: null }
+    return exclusive(async ownSignal => {
+      const signal = AbortSignal.any([lifetime, ownSignal])
+      try {
+        signal.throwIfAborted()
+        observeOwner()
+        if (isolated.cleanupPending()) return failed('stopFailed')
+        if (manuallyStopped) return owner ? failed('stopFailed') : { outcome: 'stopped', issue: null }
+        const applied = await restartCore(core, revision, signal, true)
+        signal.throwIfAborted()
+        return applied ? { outcome: 'applied', issue: null } : failed(issue ?? 'launchFailed')
+      } catch (error) {
+        if (signal.aborted) return failed('cancelled')
+        if (error instanceof Blocked) return failed('busy')
+        if (error instanceof StorageUnavailable) { reportIssue('storage'); return failed(issue ?? 'storage') }
+        return failed('launchFailed')
+      }
+    })
   }
 
   const manageStandalone: ManagerApi['manageStandalone'] = async (input) => {
@@ -406,7 +446,8 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
         }
         switch (command.action) {
           case 'stop': {
-            // Explicit Stop (not Ping) may stop ordinary running ports as before.
+            // A failed stop must not let later edits relaunch the core either.
+            manuallyStopped = true
             const [, normalStopped] = await Promise.all([isolated.retryCleanup(), stopOwner()])
             if (normalStopped) update(current.core ? 'stopped' : 'unconfigured')
             break
@@ -425,7 +466,9 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
             return refusal && status.ok ? { ...status, value: { ...status.value, issue: refusal } } : status
           }
           case 'chooseCore': actionIssue = await chooseCore(current, command.expectedRevision, signal); break
-          case 'restart': await restartCore(current.core, command.expectedRevision, signal); break
+          case 'restart':
+            if (await restartCore(current.core, command.expectedRevision, signal)) manuallyStopped = false
+            break
         }
         return await sampleStatus(signal, actionIssue)
       } catch (error) {
@@ -551,5 +594,5 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
     return quitWork
   }
 
-  return { boot, shutdown, getStandalone: () => sampleStatus(), manageStandalone, pingNodes, withSubscriptionNode }
+  return { boot, shutdown, getStandalone: () => sampleStatus(), manageStandalone, pingNodes, withSubscriptionNode, applyBindingChanges }
 }

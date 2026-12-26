@@ -16,6 +16,7 @@ export function createDesktopAdapter(api: ManagerApi): RendererAdapter {
     saveBinding: request => api.saveBinding(request),
     selectNode: request => api.selectNode(request),
     deleteBinding: request => api.deleteBinding(request),
+    moveBinding: request => api.moveBinding(request),
     pingNodes: request => api.pingNodes(request),
     saveSubscription: request => api.saveSubscription(request),
     deleteSubscription: request => api.deleteSubscription(request),

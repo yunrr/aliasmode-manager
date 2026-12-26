@@ -7,6 +7,7 @@ export const IPC_CHANNELS = Object.freeze({
   saveBinding: 'manager:save-binding',
   selectNode: 'manager:select-node',
   deleteBinding: 'manager:delete-binding',
+  moveBinding: 'manager:move-binding',
   pingNodes: 'manager:ping-nodes',
   saveSubscription: 'manager:save-subscription',
   deleteSubscription: 'manager:delete-subscription',

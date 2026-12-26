@@ -276,10 +276,12 @@ it('takes explicit app quit immediately even when an ordinary close is waiting f
   expect(mock.launch).not.toHaveBeenCalled()
 })
 
-it('blocks edits and native effects while boot acquires an owner; then saves a draft without changing active listeners', async () => {
+it('blocks edits during boot, then applies a durable save even when its renderer closes to tray', async () => {
   const launch = deferred<OwnedCore>()
-  const stop = vi.fn()
-  mock.preferences = { core, closeToTray: false }
+  let alive = true
+  const stop = vi.fn(async () => { alive = false })
+  const replacement = deferred<OwnedCore>()
+  mock.preferences = { core, closeToTray: true }
   mock.state = stateWithBoundPort()
   mock.inspect.mockResolvedValue(core)
   mock.launch.mockReturnValue(launch.promise)
@@ -293,13 +295,28 @@ it('blocks edits and native effects while boot acquires an owner; then saves a d
   expect(mock.loader).not.toHaveBeenCalled()
   expect(mock.showMessageBox).not.toHaveBeenCalled()
   expect(mock.saveState).not.toHaveBeenCalled()
-  launch.resolve({ alive: () => true, supervisionLost: new AbortController().signal, stop })
+  launch.resolve({ alive: () => alive, supervisionLost: new AbortController().signal, stop })
   await ready()
+  mock.launch.mockImplementationOnce(() => replacement.promise)
   const edit = { expectedRevision: 0, binding: { ...mock.state.portBindings[0], port: 21002 } }
-  expect(await invoke(IPC_CHANNELS.saveBinding, edit)).toMatchObject({ ok: true, value: { revision: 1, portBindings: [{ port: 21002 }] } })
-  expect(await invoke(IPC_CHANNELS.getStandalone, {})).toMatchObject({ ok: true, value: { ports: [21001], phase: 'running', pendingChanges: true } })
-  expect(mock.launch).toHaveBeenCalledTimes(1)
-  expect(stop).not.toHaveBeenCalled()
+  const saving = invoke(IPC_CHANNELS.saveBinding, edit)
+  await vi.waitFor(() => expect(mock.launch).toHaveBeenCalledTimes(2))
+  expect(alive).toBe(false)
+  expect(mock.state?.revision).toBe(1)
+  const [, plan, signal] = mock.launch.mock.calls[1]
+  expect(plan.ports).toEqual([21002])
+  mock.windows[0].close()
+  expect(mock.windows[0].isDestroyed()).toBe(true)
+  expect(mock.handlers.size).toBe(0)
+  expect(signal.aborted).toBe(false)
+  replacement.resolve({ alive: () => true, supervisionLost: new AbortController().signal, stop: vi.fn() })
+  expect(await saving).toMatchObject({
+    ok: true, value: { revision: 1, portBindings: [{ port: 21002 }], bindingApply: { outcome: 'applied', issue: null } },
+  })
+  mock.events.get('second-instance')?.()
+  expect(await invoke(IPC_CHANNELS.getStandalone, {})).toMatchObject({ ok: true, value: { ports: [21002], phase: 'running', pendingChanges: false } })
+  expect(mock.launch).toHaveBeenCalledTimes(2)
+  expect(stop).toHaveBeenCalledOnce()
 })
 
 it('destroys the opted-in renderer and binds native consent only to its originating trusted window', async () => {

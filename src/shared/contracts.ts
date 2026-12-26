@@ -179,10 +179,21 @@ export const BindingGroupSchema = z.string().max(128)
     return !absolutePathPrefix.test(readable) && safeDisplayText(readable, '') === readable
   })
 
+export const BindingDescriptionSchema = z.string().max(1024)
+export const HIDDEN_BINDING_DESCRIPTION = '描述内容已隐藏'
+export const PublicBindingDescriptionSchema = BindingDescriptionSchema.transform((description) => {
+  // A slash with literal spaces between words is punctuation, unless mixed with path-like slashes.
+  const readable = description.replace(/(?<=[\p{L}\p{M}\p{N}]) +\/ +(?=[\p{L}\p{M}\p{N}])/gu, ' ')
+  const probe = /[\\/]/u.test(readable) ? description : readable
+  const localPath = /(?:\.{1,2}|~[\p{L}\p{M}\p{N}_.-]*)[\\/]|(?:^|[^\p{L}\p{M}\p{N}])(?:[\\/]|[a-z]:[^\s])/iu
+  return localPath.test(probe) || safeDisplayText(probe, '') !== probe ? HIDDEN_BINDING_DESCRIPTION : description
+})
+
 export const BindingDtoSchema = z.strictObject({
   id: UUIDSchema,
   port: PortSchema,
   label: LabelSchema.transform((label) => safeDisplayText(label, '标签内容已隐藏')),
+  description: PublicBindingDescriptionSchema.optional(),
   group: BindingGroupSchema.optional(),
   nodeId: UUIDSchema.nullable(),
   draftTarget: BindingTargetDtoSchema.nullable(),
@@ -236,6 +247,7 @@ export const BindingDraftSchema = z.strictObject({
   id: UUIDSchema.optional(),
   port: PortSchema,
   label: LabelSchema.optional(),
+  description: BindingDescriptionSchema.trim().optional(),
   group: BindingGroupSchema.optional(),
   nodeId: UUIDSchema.nullable(),
 }).refine(({ id, label }) => id !== undefined || label !== undefined)
@@ -263,6 +275,19 @@ export const StandaloneCommandSchema = z.discriminatedUnion('action', [
 export type StandaloneStatus = z.infer<typeof StandaloneStatusSchema>
 export type StandaloneCommand = z.infer<typeof StandaloneCommandSchema>
 
+export const BindingApplyDtoSchema = z.strictObject({
+  outcome: z.enum(['applied', 'unconfigured', 'stopped', 'failed']),
+  issue: StandaloneStatusSchema.shape.issue,
+})
+export const BindingMutationDtoSchema = ManagerStateDtoSchema.safeExtend({
+  bindingApply: BindingApplyDtoSchema.optional(),
+}).refine((state) => !Object.hasOwn(state, 'bindingApply') || state.bindingApply !== undefined)
+export type BindingApplyDto = z.infer<typeof BindingApplyDtoSchema>
+export type BindingMutationDto = z.infer<typeof BindingMutationDtoSchema>
+
+const BindingMovePositionSchema = z.enum(['before', 'after'])
+export type BindingMovePosition = z.infer<typeof BindingMovePositionSchema>
+
 const revisionFields = { expectedRevision: RevisionSchema }
 const SaveSubscriptionRequestSchema = z.strictObject({
   ...revisionFields,
@@ -276,9 +301,10 @@ export const ManagerApiSchemas = {
   getState: { request: EmptyRequestSchema, response: SafeResultSchema(ManagerStateDtoSchema) },
   getStandalone: { request: EmptyRequestSchema, response: SafeResultSchema(StandaloneStatusSchema) },
   manageStandalone: { request: StandaloneCommandSchema, response: SafeResultSchema(StandaloneStatusSchema) },
-  saveBinding: { request: z.strictObject({ ...revisionFields, binding: BindingDraftSchema }), response: SafeResultSchema(ManagerStateDtoSchema) },
-  selectNode: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema, nodeId: UUIDSchema.nullable() }), response: SafeResultSchema(ManagerStateDtoSchema) },
-  deleteBinding: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema }), response: SafeResultSchema(ManagerStateDtoSchema) },
+  saveBinding: { request: z.strictObject({ ...revisionFields, binding: BindingDraftSchema }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  selectNode: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema, nodeId: UUIDSchema.nullable() }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  deleteBinding: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  moveBinding: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema, anchorId: UUIDSchema, position: BindingMovePositionSchema }), response: SafeResultSchema(ManagerStateDtoSchema) },
   pingNodes: { request: PingNodesRequestSchema, response: SafeResultSchema(NodePingBatchDtoSchema) },
   saveSubscription: { request: SaveSubscriptionRequestSchema, response: SafeResultSchema(ManagerStateDtoSchema) },
   deleteSubscription: { request: z.strictObject({ ...revisionFields, id: UUIDSchema }), response: SafeResultSchema(ManagerStateDtoSchema) },
@@ -295,9 +321,10 @@ export interface ManagerApi {
   getState(): Promise<ApiResult<ManagerStateDto>>
   getStandalone(): Promise<ApiResult<StandaloneStatus>>
   manageStandalone(request: StandaloneCommand): Promise<ApiResult<StandaloneStatus>>
-  saveBinding(request: z.infer<typeof ManagerApiSchemas.saveBinding.request>): Promise<ApiResult<ManagerStateDto>>
-  selectNode(request: z.infer<typeof ManagerApiSchemas.selectNode.request>): Promise<ApiResult<ManagerStateDto>>
-  deleteBinding(request: z.infer<typeof ManagerApiSchemas.deleteBinding.request>): Promise<ApiResult<ManagerStateDto>>
+  saveBinding(request: z.infer<typeof ManagerApiSchemas.saveBinding.request>): Promise<ApiResult<BindingMutationDto>>
+  selectNode(request: z.infer<typeof ManagerApiSchemas.selectNode.request>): Promise<ApiResult<BindingMutationDto>>
+  deleteBinding(request: z.infer<typeof ManagerApiSchemas.deleteBinding.request>): Promise<ApiResult<BindingMutationDto>>
+  moveBinding(request: z.infer<typeof ManagerApiSchemas.moveBinding.request>): Promise<ApiResult<ManagerStateDto>>
   pingNodes(request: PingNodesRequest): Promise<ApiResult<NodePingBatchDto>>
   saveSubscription(request: SaveSubscriptionRequest): Promise<ApiResult<ManagerStateDto>>
   deleteSubscription(request: DeleteSubscriptionRequest): Promise<ApiResult<ManagerStateDto>>

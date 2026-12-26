@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
+import { moveBindingOrder } from '../../shared/binding-order.js'
 import { ManagerApiSchemas, MAX_BINDINGS, safeError, type ApiResult, type ManagerApi, type SafeError } from '../../shared/contracts.js'
 import type { AppState, PortBinding } from '../../shared/state.js'
 import { createNodeSupport } from '../standalone/compiler.js'
 import type { StateRepository } from '../storage/state-repository.js'
 
 type Repository = Pick<StateRepository, 'read' | 'mutate'>
-type BindingApi = Pick<ManagerApi, 'saveBinding' | 'deleteBinding' | 'selectNode'>
+type BindingApi = Pick<ManagerApi, 'saveBinding' | 'deleteBinding' | 'selectNode' | 'moveBinding'>
 type Request<M extends keyof BindingApi> = Parameters<BindingApi[M]>[0]
 type Edit = (state: AppState) => ApiResult<boolean>
 
@@ -37,12 +38,18 @@ export class BindingService {
       const label = binding.label ?? existing?.label
       if (label === undefined) return failure('INVALID_REQUEST')
       const nextGroup = binding.group === undefined ? existing?.group : binding.group === '' ? undefined : binding.group
+      const nextDescription = binding.description === undefined ? existing?.description : binding.description || undefined
       if (existing && existing.nodeId !== null && binding.nodeId === null) return failure('VALIDATION_FAILED')
       if (!existing && state.portBindings.length >= MAX_BINDINGS) return failure('VALIDATION_FAILED')
       if (state.portBindings.some((entry) => entry.port === binding.port && entry.id !== existing?.id)) return failure('PORT_DUPLICATE')
-      if (existing && existing.port === binding.port && existing.label === label && existing.nodeId === binding.nodeId && existing.group === nextGroup) return changed(false)
-      const next: PortBinding = { id: existing?.id ?? randomUUID(), port: binding.port, label, ...(nextGroup === undefined ? {} : { group: nextGroup }), nodeId: binding.nodeId }
-      // A label edit can retain an anomalous reference, but not assign it to a new port.
+      if (existing && existing.port === binding.port && existing.label === label && existing.nodeId === binding.nodeId &&
+        existing.group === nextGroup && (existing.description ?? '') === (nextDescription ?? '')) return changed(false)
+      const next: PortBinding = {
+        id: existing?.id ?? randomUUID(), port: binding.port, label, nodeId: binding.nodeId,
+        ...(nextGroup === undefined ? {} : { group: nextGroup }),
+        ...(nextDescription === undefined ? {} : { description: nextDescription }),
+      }
+      // A metadata edit can retain an anomalous reference, but not assign it to a new port.
       if (next.nodeId !== null && (!existing || next.nodeId !== existing.nodeId || next.port !== existing.port)) {
         const valid = checkNewTarget(state, next.nodeId)
         if (!valid.ok) return valid
@@ -77,6 +84,19 @@ export class BindingService {
       const valid = checkNewTarget(state, nodeId)
       if (!valid.ok) return valid
       row.nodeId = nodeId
+      return changed(true)
+    })
+  }
+
+  async moveBinding(request: Request<'moveBinding'>): Promise<ApiResult<AppState>> {
+    const parsed = ManagerApiSchemas.moveBinding.request.safeParse(request)
+    if (!parsed.success) return failure('INVALID_REQUEST')
+    const { expectedRevision, bindingId, anchorId, position } = parsed.data
+    return this.edit(expectedRevision, (state) => {
+      const reordered = moveBindingOrder(state.portBindings, bindingId, anchorId, position)
+      if (reordered === null) return failure('NOT_FOUND', true)
+      if (reordered === state.portBindings) return changed(false)
+      state.portBindings = reordered
       return changed(true)
     })
   }
