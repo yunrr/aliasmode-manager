@@ -15,4 +15,10 @@ export const IPC_CHANNELS = Object.freeze({
   setSubscriptionRoute: 'manager:set-subscription-route',
 } as const satisfies Record<keyof ManagerApi, string>)
 
+// One opt-in invoke channel and one main-to-preload event; neither is a public bridge method.
+export const PING_NODES_PROGRESS_IPC = Object.freeze({
+  invoke: 'manager:ping-nodes-with-progress',
+  result: 'manager:ping-nodes-progress',
+} as const)
+
 export type ManagerMethod = keyof typeof IPC_CHANNELS

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { ManagerView } from '../../../src/renderer/App'
+import { createDesktopAdapter } from '../../../src/renderer/adapter'
 import { createDemoAdapter, createDemoState } from '../../../src/renderer/demo'
 import { safeError, type ApiResult, type ManagerApi, type NodePingBatchDto, type NodePingResultDto, type StandaloneStatus } from '../../../src/shared/contracts'
 
@@ -47,6 +48,75 @@ describe('independent node Ping', () => {
     expect(manageStandalone).not.toHaveBeenCalled()
   })
 
+  it('shows only matching batch progress before settlement and keeps the whole operation busy', async () => {
+    const demo = createDemoAdapter()
+    const data = createDemoState()
+    const [first, second, third] = data.nodes.map(node => node.id)
+    const pending = deferred()
+    const pingNodes = vi.fn<ManagerApi['pingNodes']>().mockReturnValue(pending.promise)
+    render(<ManagerView adapter={createDesktopAdapter({ ...demo, getStandalone: ready, pingNodes })} mode="desktop" />)
+    await waitFor(() => expect(nav('批量 Ping')).toBeEnabled())
+    fireEvent.click(nav('批量 Ping'))
+    expect(pingNodes).toHaveBeenCalledExactlyOnceWith({ expectedRevision: 12, nodeIds: [first, second, third] }, expect.any(Function))
+    const onResult = pingNodes.mock.calls[0][1]!
+    expect(port(10808).getByText('测量中')).toBeVisible()
+    act(() => {
+      onResult(delay(data.nodes[6].id, 201)) // Eligible, but not in this batch.
+      onResult(delay(first, 35))
+      onResult(delay(first, 202))
+    })
+    expect(await port(10808).findByText('35 ms')).toBeVisible()
+    expect(port(10810).getByText('35 ms')).toBeVisible()
+    expect(port(10809).getByText('测量中')).toBeVisible()
+    expect(nav('批量 Ping')).toHaveAttribute('aria-disabled', 'true')
+    expect(nav('编辑端口 10808')).toBeDisabled()
+    fireEvent.click(nav('批量 Ping'))
+    expect(pingNodes).toHaveBeenCalledTimes(1)
+    fireEvent.click(nav('节点目录'))
+    expect(screen.getByRole('button', { name: /^重测 Ping 节点 香港 · Central 01/ })).toHaveAccessibleDescription('35 ms')
+    expect(screen.queryByText('201 ms')).not.toBeInTheDocument()
+    expect(screen.queryByText('202 ms')).not.toBeInTheDocument()
+    await act(async () => pending.resolve(ok({ results: [delay(first), delay(second, 71), delay(third, 49)] })))
+    fireEvent.click(nav('端口分配'))
+    expect(port(10808).getByText('83 ms')).toBeVisible()
+    expect(port(10809).getByText('71 ms')).toBeVisible()
+    expect(nav('批量 Ping')).not.toHaveAttribute('aria-disabled', 'true')
+  })
+
+  it.each([
+    ['cancellation', { ok: false, error: safeError('CANCELLED', 'ping', '') } as const, /已取消 Ping/],
+    ['invalid final result', ok({ results: [] }), /返回与本次请求不符/],
+  ] as const)('rolls back visible and queued batch progress on %s and ignores later callbacks', async (_case, outcome, message) => {
+    const demo = createDemoAdapter()
+    const [first, second, third] = createDemoState().nodes.map(node => node.id)
+    const pending = deferred()
+    const next = deferred()
+    const pingNodes = vi.fn<ManagerApi['pingNodes']>().mockReturnValueOnce(pending.promise).mockReturnValueOnce(next.promise)
+    render(<ManagerView adapter={{ ...demo, pingNodes }} mode="synthetic" />)
+    await waitFor(() => expect(nav('批量 Ping')).toBeEnabled())
+    fireEvent.click(nav('批量 Ping'))
+    const onResult = pingNodes.mock.calls[0][1]!
+    act(() => onResult(delay(first, 35)))
+    expect(await port(10808).findByText('35 ms')).toBeVisible()
+    await act(async () => {
+      onResult(delay(second, 71))
+      pending.resolve(outcome)
+    })
+    expect(screen.getByText(message)).toBeVisible()
+    expect(port(10808).queryByText('35 ms')).not.toBeInTheDocument()
+    expect(port(10809).queryByText('71 ms')).not.toBeInTheDocument()
+    expect(port(10809).queryByText('测量中')).not.toBeInTheDocument()
+    expect(nav('批量 Ping')).not.toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(nav('批量 Ping'))
+    await act(async () => {
+      onResult(delay(third, 203))
+      await new Promise(resolve => window.requestAnimationFrame(resolve))
+    })
+    expect(port(10813).getByText('测量中')).toBeVisible()
+    expect(port(10813).queryByText('203 ms')).not.toBeInTheDocument()
+    await act(async () => next.resolve(ok({ results: [delay(first), delay(second), delay(third)] })))
+  })
+
   it('filters batches across virtual rows, measures eligible unbound nodes, and summarizes all independent statuses', async () => {
     const demo = createDemoAdapter('large')
     const statuses = ['timeout', 'failed', 'unverified', 'unavailable'] as const
@@ -62,7 +132,7 @@ describe('independent node Ping', () => {
     fireEvent.click(nav('批量 Ping'))
     const expected = data.nodes.filter(node => node.sourceId === data.sources[1].id && node.name.includes('Seattle')).map(node => node.id)
     expect(expected.length).toBeGreaterThan(1000)
-    expect(pingNodes).toHaveBeenCalledExactlyOnceWith({ expectedRevision: 12, nodeIds: expected })
+    expect(pingNodes).toHaveBeenCalledExactlyOnceWith({ expectedRevision: 12, nodeIds: expected }, expect.any(Function))
     expect(await screen.findByText(/成功 .*超时 1 · 失败 1 · 未确认 1 · 不可用 1/)).toBeVisible()
   })
 
@@ -117,17 +187,25 @@ describe('independent node Ping', () => {
     expect(screen.queryByText(/Ping 结果/)).toBeNull()
   })
 
-  it('drops a late result if the adapter/workspace changes at the same revision', async () => {
+  it('drops visible, queued and late batch results when the adapter/workspace changes at the same revision', async () => {
     const pending = deferred()
     const demo = createDemoAdapter()
-    const first = { ...demo, pingNodes: vi.fn().mockReturnValue(pending.promise) }
-    const user = userEvent.setup()
-    const { rerender } = render(<ManagerView adapter={first} mode="synthetic" />)
-    await user.click(await screen.findByRole('button', { name: 'Ping 端口 10808 的草稿目标' }))
-    const next = createDemoAdapter()
-    rerender(<ManagerView adapter={next} mode="synthetic" />)
-    await act(async () => pending.resolve(ok({ results: [delay(createDemoState().nodes[0].id, 399)] })))
+    const [first, second, third] = createDemoState().nodes.map(node => node.id)
+    const pingNodes = vi.fn<ManagerApi['pingNodes']>().mockReturnValue(pending.promise)
+    const { rerender } = render(<ManagerView adapter={{ ...demo, pingNodes }} mode="synthetic" />)
+    await waitFor(() => expect(nav('批量 Ping')).toBeEnabled())
+    fireEvent.click(nav('批量 Ping'))
+    const onResult = pingNodes.mock.calls[0][1]!
+    act(() => onResult(delay(first, 397)))
+    expect(await port(10808).findByText('397 ms')).toBeVisible()
+    act(() => onResult(delay(second, 398)))
+    rerender(<ManagerView adapter={createDemoAdapter()} mode="synthetic" />)
+    await act(async () => {
+      onResult(delay(third, 399))
+      pending.resolve(ok({ results: [delay(first, 397), delay(second, 398), delay(third, 399)] }))
+      await new Promise(resolve => window.requestAnimationFrame(resolve))
+    })
     expect(await screen.findByRole('button', { name: 'Ping 端口 10808 的草稿目标' })).toBeEnabled()
-    expect(screen.queryByText(/399 ms/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/39[789] ms/)).not.toBeInTheDocument()
   })
 })

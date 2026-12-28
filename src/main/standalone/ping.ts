@@ -16,6 +16,7 @@ type PingOptions = {
   activePorts: readonly number[]
   signal: AbortSignal
   read: (signal: AbortSignal) => Promise<AppState>
+  onResult?: (result: NodePingResultDto) => void
 }
 
 export class PingFailure extends Error {
@@ -36,7 +37,10 @@ async function readCurrent(options: PingOptions, targets: Target[], budget: Batc
   throw new PingFailure('stale')
 }
 
-async function probePorts(ports: number[], signal: AbortSignal, checkBudget: () => void): Promise<ProbeReply[]> {
+async function probePorts(
+  ports: number[], signal: AbortSignal, checkBudget: () => void,
+  onReply?: (index: number, reply: ProbeReply) => void,
+): Promise<ProbeReply[]> {
   let cursor = 0
   const replies: ProbeReply[] = []
   const worker = async () => {
@@ -45,7 +49,12 @@ async function probePorts(ports: number[], signal: AbortSignal, checkBudget: () 
       const index = cursor++
       const reply = await probeProxyDelay(ports[index], signal)
         .catch((): ProbeReply => ({ status: 'failed', delayMs: null }))
-      if (!signal.aborted) replies[index] = reply
+      if (signal.aborted) return
+      replies[index] = reply
+      if (onReply) {
+        checkBudget()
+        onReply(index, reply)
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(ports.length, MAX_PROBES) }, worker))
@@ -55,24 +64,38 @@ async function probePorts(ports: number[], signal: AbortSignal, checkBudget: () 
 
 /** Called under the controller's exclusive operation, with its shared quit barrier. */
 export function createStandalonePing(isolated: IsolatedCore) {
-  async function measure(chunk: Target[], options: PingOptions, budget: BatchBudget): Promise<ProbeReply[]> {
+  async function measure(
+    chunk: Target[], options: PingOptions, budget: BatchBudget, publish?: PingOptions['onResult'],
+  ): Promise<ProbeReply[]> {
     const result = await isolated.run({
       core: options.core, nodeIds: chunk.map(({ nodeId }) => nodeId), activePorts: options.activePorts,
       checkConfig: true, readCurrent: signal => readCurrent(options, chunk, budget, signal),
-    }, budget, (ports, signal) => probePorts(ports, signal, budget.check))
+    }, budget, (ports, signal) => probePorts(ports, signal, budget.check, publish && ((index, reply) => {
+      publish({ nodeId: chunk[index].nodeId, ...reply })
+    })))
     if (result.started) return result.value
     budget.check()
-    if (chunk.length === 1) return [{ status: 'failed', delayMs: null }]
+    if (chunk.length === 1) {
+      const reply = { status: 'failed', delayMs: null } as const
+      publish?.({ nodeId: chunk[0].nodeId, ...reply })
+      return [reply]
+    }
     // Each child is strictly smaller (initially at most CHUNK_SIZE). Finish
     // the left child and its cleanup before checking or running the right.
     const middle = Math.floor(chunk.length / 2)
-    const left = await measure(chunk.slice(0, middle), options, budget)
-    const right = await measure(chunk.slice(middle), options, budget)
+    const left = await measure(chunk.slice(0, middle), options, budget, publish)
+    const right = await measure(chunk.slice(middle), options, budget, publish)
     return [...left, ...right]
   }
 
   return async function run(options: PingOptions): Promise<NodePingBatchDto> {
-    const { nodeIds, signal, read } = options
+    const { nodeIds, signal, read, onResult } = options
+    // Progress is provisional; only the final result proves cleanup and revision.
+    const publish = typeof onResult === 'function' ? (result: NodePingResultDto) => {
+      if (signal.aborted) return
+      try { void Promise.resolve(onResult({ ...result })).catch(() => { /* Observer only. */ }) }
+      catch { /* Observer failure cannot change measurements or cleanup. */ }
+    } : undefined
     const initial = await read(signal)
     signal.throwIfAborted()
     const nodes = new Map(initial.nodes.map(node => [node.id, node]))
@@ -80,8 +103,16 @@ export function createStandalonePing(isolated: IsolatedCore) {
     const targets: Target[] = []
     const results = nodeIds.map((nodeId, index): NodePingResultDto => {
       const node = nodes.get(nodeId)
-      if (!node || node.sourceStatus === 'missing') return { nodeId, status: 'unavailable', delayMs: null }
-      if (node.sourceStatus !== 'present' || !supported(nodeId)) return { nodeId, status: 'unverified', delayMs: null }
+      if (!node || node.sourceStatus === 'missing') {
+        const result = { nodeId, status: 'unavailable', delayMs: null } as const
+        publish?.(result)
+        return result
+      }
+      if (node.sourceStatus !== 'present' || !supported(nodeId)) {
+        const result = { nodeId, status: 'unverified', delayMs: null } as const
+        publish?.(result)
+        return result
+      }
       targets.push({ nodeId, index })
       return { nodeId, status: 'unavailable', delayMs: null }
     })
@@ -93,7 +124,7 @@ export function createStandalonePing(isolated: IsolatedCore) {
     try {
       for (let offset = 0; offset < targets.length; offset += CHUNK_SIZE) {
         const chunk = targets.slice(offset, offset + CHUNK_SIZE)
-        const replies = await measure(chunk, options, budget)
+        const replies = await measure(chunk, options, budget, publish)
         budget.check()
         for (const [i, { index, nodeId }] of chunk.entries()) results[index] = { nodeId, ...replies[i] }
       }

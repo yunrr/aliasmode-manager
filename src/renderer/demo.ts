@@ -249,7 +249,7 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       if (results.some(result => result.ok)) persist()
       return success({ state: publicState(), results })
     },
-    async pingNodes({ expectedRevision, nodeIds }) {
+    async pingNodes({ expectedRevision, nodeIds }, onResult) {
       if (state.revision !== expectedRevision) return conflict()
       const nodes = new Map(state.nodes.map(node => [node.id, node]))
       const results: NodePingResultDto[] = nodeIds.map(nodeId => {
@@ -259,6 +259,15 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
         const seed = Number(nodeId.slice(-6))
         return seed % 11 === 0 ? { nodeId, status: 'timeout', delayMs: null } : { nodeId, status: 'ok', delayMs: 30 + seed % 160 }
       })
+      if (onResult) {
+        // Show progress in a few waves without making large demo catalogs take minutes.
+        const waveSize = Math.ceil(results.length / 4)
+        for (let index = 0; index < results.length; index++) {
+          if (index > 0 && index % waveSize === 0) await new Promise(resolve => setTimeout(resolve, 32))
+          if (state.revision !== expectedRevision) return conflict()
+          try { onResult({ ...results[index] }) } catch { /* Progress does not change the outcome. */ }
+        }
+      }
       return success({ results })
     },
   }

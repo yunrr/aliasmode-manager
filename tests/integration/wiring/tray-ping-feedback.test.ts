@@ -58,7 +58,7 @@ vi.mock('electron', async () => {
       },
     },
     BrowserWindow: class extends EventEmitter {
-      webContents = { mainFrame: { url: rendererUrl }, setWindowOpenHandler() {}, on() {} }
+      webContents = Object.assign(new EventEmitter(), { mainFrame: { url: rendererUrl }, setWindowOpenHandler() {} })
       private destroyed = false
       constructor() { super(); host.windows.push(this) }
       isDestroyed() { return this.destroyed }

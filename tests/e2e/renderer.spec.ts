@@ -371,6 +371,74 @@ for (const { width, height, scale } of [{ width: 390, height: 844, scale: 1 }, {
   })
 }
 
+test('node Ping sorts in both views and the picker keeps five aligned, readable columns', async ({ page }) => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 900, height: 620 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport)
+    await page.goto(`${origin}/?demo=1`)
+    await page.getByRole('button', { name: 'Ping 端口 10808 的草稿目标' }).click()
+    await expect(page.getByRole('button', { name: '重测 Ping 端口 10808 的草稿目标' })).toHaveAccessibleDescription('130 ms')
+    await page.getByRole('button', { name: '为端口 10809 选择节点' }).click()
+    const modal = page.getByRole('dialog')
+    const headers = modal.getByRole('group', { name: '节点排序' })
+    const sortPing = headers.getByRole('button', { name: 'Ping', exact: true })
+    const options = modal.getByRole('listbox').getByRole('option')
+    const tokyo = modal.getByRole('option', { name: /^日本 · Tokyo 02/ })
+    await expect(headers.getByRole('button')).toHaveCount(5)
+    await modal.getByRole('button', { name: 'Ping 选择器中的节点', exact: true }).click()
+    await expect(tokyo).toHaveAccessibleDescription('131 ms')
+    await sortPing.press('Enter')
+    await expect(sortPing).toHaveAccessibleDescription('升序')
+    await expect(options.first()).toHaveAccessibleDescription('130 ms')
+    await sortPing.press('Space')
+    await expect(sortPing).toHaveAccessibleDescription('降序')
+    await expect(options.first()).toHaveAccessibleDescription('131 ms')
+    await expect(tokyo).toHaveAttribute('aria-selected', 'true')
+    await expect(tokyo.getByRole('button')).toHaveCount(0)
+    await expect(tokyo.locator('.picker-ping-value')).toBeInViewport({ ratio: 1 })
+    await expect(sortPing).toBeInViewport({ ratio: 1 })
+    expect(await tokyo.evaluate(node => {
+      const head = node.closest('.picker-results')!.querySelector('.picker-sort-head')!
+      const cells = [...node.children]
+      const value = node.querySelector<HTMLElement>('.picker-ping-value')!
+      const row = node.getBoundingClientRect()
+      const aligned = cells.length === 5 && cells.every((cell, index) => {
+        const cellBox = cell.getBoundingClientRect()
+        const headerBox = head.children[index].getBoundingClientRect()
+        return Math.abs(cellBox.left - headerBox.left) < 1 && cellBox.right <= headerBox.right + 1 &&
+          cellBox.top >= row.top && cellBox.bottom <= row.bottom
+      })
+      const label = node.querySelector('strong')!
+      const probe = label.cloneNode() as HTMLElement
+      probe.textContent = label.textContent!.repeat(30)
+      label.after(probe)
+      const ellipsis = label.title === label.textContent && probe.scrollWidth > probe.clientWidth &&
+        getComputedStyle(probe).textOverflow === 'ellipsis' && getComputedStyle(probe).whiteSpace === 'nowrap'
+      probe.remove()
+      return { aligned, ellipsis, readable: value.scrollWidth <= value.clientWidth + 1 }
+    })).toEqual({ aligned: true, ellipsis: true, readable: true })
+
+    const search = modal.getByRole('combobox')
+    const activeId = await tokyo.getAttribute('id')
+    await search.press('Home')
+    await expect(search).toHaveAttribute('aria-activedescendant', activeId!)
+    await headers.getByRole('button', { name: '绑定', exact: true }).click()
+    await expect(search).toHaveAttribute('aria-activedescendant', activeId!)
+    await expect(tokyo).toBeInViewport({ ratio: 1 })
+    expect(Number(await tokyo.getAttribute('aria-posinset'))).toBeGreaterThan(100)
+    await page.keyboard.press('Escape')
+
+    await page.getByRole('button', { name: '节点目录', exact: true }).click()
+    const table = page.getByRole('table', { name: '节点状态与引用' })
+    const catalogHeader = table.getByRole('columnheader', { name: 'Ping', exact: true })
+    await catalogHeader.getByRole('button').click()
+    await expect(catalogHeader).toHaveAttribute('aria-sort', 'ascending')
+    await expect(table.getByRole('row').nth(1)).toContainText('130 ms')
+    await catalogHeader.getByRole('button').click()
+    await expect(catalogHeader).toHaveAttribute('aria-sort', 'descending')
+    await expect(table.getByRole('row').nth(1)).toContainText('131 ms')
+  }
+})
+
 test('10k search P95 < 200 ms including debounce (Edge, not native paint)', async ({ page }) => {
   await page.goto(`${origin}/?demo=1&scenario=large`)
   await page.getByRole('button', { name: '节点目录', exact: true }).click()

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ManagerStateDto, NodePingBatchDto, NodePingResultDto, SafeError } from '../shared/contracts'
+import { NodePingResultDtoSchema, type ManagerStateDto, type NodePingBatchDto, type NodePingResultDto, type SafeError } from '../shared/contracts'
 import type { RendererAdapter, RunAction } from './adapter'
 import { assignmentBlocker } from './model'
 
@@ -45,11 +45,14 @@ function summarize({ results }: NodePingBatchDto, ids: string[], batchMode: bool
 }
 
 export function useNodePing(adapter: RendererAdapter, state: ManagerStateDto | null, run: RunAction, blockReason: string | null, stale: boolean, synthetic: boolean): NodePing {
-  const currentState = useRef<ManagerStateDto | null>(null)
+  const currentScope = useRef<{ state: ManagerStateDto; stopProgress?: () => void } | null>(null)
   useLayoutEffect(() => {
-    currentState.current = stale ? null : state
-    return () => { currentState.current = null }
-  }, [state, stale])
+    currentScope.current = !stale && state ? { state } : null
+    return () => {
+      currentScope.current?.stopProgress?.()
+      currentScope.current = null
+    }
+  }, [adapter, state, stale])
   const [session, setSession] = useState<{ state: ManagerStateDto; rows: ReadonlyMap<string, PingRow>; pending: boolean; summary: string; conflict: boolean; kind: PingKind }>()
   const eligible = useMemo(() => new Set(state?.nodes.filter(node => !assignmentBlocker(node)).map(node => node.id)), [state])
   const current = session?.state === state ? session : undefined
@@ -57,34 +60,67 @@ export function useNodePing(adapter: RendererAdapter, state: ManagerStateDto | n
   function start(ids: string[], kind: PingKind) {
     const nodeIds = [...new Set(ids)]
     if (!state || blockReason || !nodeIds.length || nodeIds.length > batchLimit || nodeIds.some(id => !eligible.has(id))) return
-    const scope = state
-    const isCurrent = () => currentState.current === scope
-    if (!isCurrent()) return
+    const active = currentScope.current
+    if (!active || active.state !== state) return
+    const scope = active
+    const { state: expectedState } = scope
+    const isCurrent = () => currentScope.current === scope
     const batchMode = kind === 'batch' || kind === 'catalogBatch'
     const label = batchMode ? `本次筛选 ${nodeIds.length} 个候选节点` : kind === 'port' ? '1 个草稿目标' : '1 个选定节点'
+    const pendingSummary = `Ping · ${label}：${synthetic ? '正在生成模拟结果' : '正在测量'}…`
+    const remaining = batchMode ? new Set(nodeIds) : undefined
+    let queued: NodePingResultDto[] = []
+    let frame: number | null = null
+    function stopProgress() {
+      if (scope.stopProgress !== stopProgress) return
+      scope.stopProgress = undefined
+      if (frame !== null) window.cancelAnimationFrame(frame)
+      frame = null
+      queued = []
+    }
+    function onResult(value: NodePingResultDto) {
+      if (!isCurrent() || scope.stopProgress !== stopProgress) return
+      const parsed = NodePingResultDtoSchema.safeParse(value)
+      if (!parsed.success || !remaining?.delete(parsed.data.nodeId)) return
+      queued.push(parsed.data)
+      if (frame === null) frame = window.requestAnimationFrame(() => {
+        frame = null
+        if (!isCurrent() || scope.stopProgress !== stopProgress) return
+        const results = queued
+        queued = []
+        update(pendingSummary, true, rows => { for (const result of results) rows.set(result.nodeId, result) })
+      })
+    }
     function update(summary: string, pending: boolean, apply: (rows: Map<string, PingRow>) => void, conflict = false) {
       setSession(previous => {
-        const rows = new Map(previous?.state === scope && !conflict ? previous.rows : emptyResults)
+        const rows = new Map(previous?.state === expectedState && !conflict ? previous.rows : emptyResults)
         apply(rows)
-        return { state: scope, rows, pending, summary: `${synthetic ? '模拟 · ' : ''}${summary}`, conflict, kind }
+        return { state: expectedState, rows, pending, summary: `${synthetic ? '模拟 · ' : ''}${summary}`, conflict, kind }
       })
     }
     function failed(message: string, conflict = false) {
       update(message, false, rows => { for (const id of nodeIds) rows.delete(id) }, conflict)
     }
     void run(pingAction, () => {
-      update(`Ping · ${label}：${synthetic ? '正在生成模拟结果' : '正在测量'}…`, true, rows => {
+      update(pendingSummary, true, rows => {
         for (const id of nodeIds) rows.set(id, { status: 'pending' })
       })
-      return adapter.pingNodes({ expectedRevision: scope.revision, nodeIds })
+      const request = { expectedRevision: expectedState.revision, nodeIds }
+      if (!batchMode) return adapter.pingNodes(request)
+      scope.stopProgress = stopProgress
+      return adapter.pingNodes(request, onResult)
     }, {
       isCurrent,
       after: batch => {
+        stopProgress()
         const summary = summarize(batch, nodeIds, batchMode)
         if (!summary) { failed('Ping 返回与本次请求不符，未采用结果。'); return }
         update(summary, false, rows => { for (const result of batch.results) rows.set(result.nodeId, result) })
       },
-      onError: error => failed(pingError(error), error?.code === 'REVISION_CONFLICT'),
+      onError: error => {
+        stopProgress()
+        failed(pingError(error), error?.code === 'REVISION_CONFLICT')
+      },
     })
   }
   return { eligible, rows: stale ? emptyResults : current?.rows ?? emptyResults, pending: !stale && !!current?.pending,

@@ -1,14 +1,20 @@
+import { EventEmitter } from 'node:events'
 import type { IpcMainInvokeEvent } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
-import { IPC_CHANNELS, type ManagerMethod } from '../../../src/shared/ipc-channels.js'
-import { safeError, type ManagerApi, type ManagerStateDto, type StandaloneStatus } from '../../../src/shared/contracts.js'
+import { IPC_CHANNELS, PING_NODES_PROGRESS_IPC, type ManagerMethod } from '../../../src/shared/ipc-channels.js'
+import { safeError, type ManagerApi, type ManagerStateDto, type NodePingResultDto, type StandaloneStatus } from '../../../src/shared/contracts.js'
 import { dispatchManagerIpc, registerManagerIpc, type IpcMainPort } from '../../../src/main/ipc.js'
 
 const electron = vi.hoisted(() => ({
   exposeInMainWorld: vi.fn<(key: string, api: ManagerApi) => void>(),
   invoke: vi.fn<(channel: string, request: unknown) => Promise<unknown>>(async () => null),
+  on: vi.fn<(channel: string, listener: (event: unknown, payload: unknown) => void) => void>(),
+  removeListener: vi.fn(),
 }))
-vi.mock('electron', () => ({ contextBridge: { exposeInMainWorld: electron.exposeInMainWorld }, ipcRenderer: { invoke: electron.invoke } }))
+vi.mock('electron', () => ({
+  contextBridge: { exposeInMainWorld: electron.exposeInMainWorld },
+  ipcRenderer: { invoke: electron.invoke, on: electron.on, removeListener: electron.removeListener },
+}))
 
 const documentUrl = 'file:///app/out/renderer/index.html'
 const sourceId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -19,9 +25,17 @@ const rejected = { ok: false, error: { code: 'INVALID_REQUEST' } }
 const internal = { ok: false, error: { code: 'INTERNAL_ERROR' } }
 
 function trustedEvent(url = documentUrl, frameIsMain = true): IpcMainInvokeEvent {
-  const mainFrame = { url }
+  const mainFrame = { url, send: vi.fn(), isDestroyed: vi.fn(() => false), detached: false }
   const senderFrame = frameIsMain ? mainFrame : { url }
-  return { sender: { mainFrame }, senderFrame } as unknown as IpcMainInvokeEvent
+  const sender = Object.assign(new EventEmitter(), { mainFrame, isDestroyed: vi.fn(() => false) })
+  return { sender, senderFrame } as unknown as IpcMainInvokeEvent
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 
 function mockApi(overrides: Partial<ManagerApi> = {}): ManagerApi {
@@ -96,7 +110,8 @@ describe('narrow main-process IPC boundary', () => {
     const response = { ok: true as const, value: { results: [{ nodeId, status: 'ok' as const, delayMs: 42 }] } }
     const pingNodes = vi.fn<ManagerApi['pingNodes']>().mockResolvedValue(response)
     const { origin, handlers, dispose } = register(mockApi({ pingNodes }))
-    expect([...handlers.keys()].sort()).toEqual(Object.values(IPC_CHANNELS).sort())
+    expect([...handlers.keys()].sort()).toEqual([...Object.values(IPC_CHANNELS), PING_NODES_PROGRESS_IPC.invoke].sort())
+    expect(handlers.has(PING_NODES_PROGRESS_IPC.result)).toBe(false)
     expect(handlers.has('manager:unbind')).toBe(false)
     const handler = handlers.get(IPC_CHANNELS.pingNodes)!
     expect(await handler(origin, { ...request, expectedRevision: -1 })).toMatchObject(rejected)
@@ -113,6 +128,77 @@ describe('narrow main-process IPC boundary', () => {
     expect(JSON.stringify(unsafe)).not.toContain('synthetic-private')
     dispose()
   })
+
+  it('only sends strict, requested, unique progress from the fixed handler while the call is pending', async () => {
+    const result = { nodeId, status: 'ok', delayMs: 42 } as const
+    const response = { ok: true, value: { results: [result] } } as const
+    const work = deferred<Awaited<ReturnType<ManagerApi['pingNodes']>>>()
+    const pingNodes = vi.fn<ManagerApi['pingNodes']>(() => work.promise)
+    const { origin, handlers, dispose } = register(mockApi({ pingNodes }))
+    const handler = handlers.get(PING_NODES_PROGRESS_IPC.invoke)!
+    const request = { expectedRevision: 7, nodeIds: [nodeId] }
+    const packet = { requestId: sourceId, request }
+    expect(await handler(trustedEvent(), packet)).toMatchObject(rejected)
+    expect(await handler({ ...origin, senderFrame: trustedEvent().senderFrame }, packet)).toMatchObject(rejected)
+    for (const invalid of [request, { ...packet, requestId: 'invalid' }, { ...packet, channel: 'other' }, { ...packet, request: { ...request, url: subscriptionUrl } }]) {
+      expect(await handler(origin, invalid)).toMatchObject(rejected)
+    }
+    expect(await handlers.get(IPC_CHANNELS.pingNodes)!(origin, packet)).toMatchObject(rejected)
+    expect(pingNodes).not.toHaveBeenCalled()
+
+    const pending = handler(origin, packet)
+    expect(await handler(origin, packet)).toMatchObject(rejected)
+    const [, publish] = pingNodes.mock.calls[0]
+    const send = origin.senderFrame!.send
+    const secretRow = { ...result, rawName: subscriptionUrl }
+    publish?.(secretRow)
+    publish?.({ ...result, nodeId: sourceId })
+    publish?.({ ...result, delayMs: 0 })
+    expect(send).not.toHaveBeenCalled()
+    expect(pingNodes).toHaveBeenCalledExactlyOnceWith(request, expect.any(Function))
+    publish?.(result)
+    publish?.(result)
+    expect(send).toHaveBeenCalledExactlyOnceWith(PING_NODES_PROGRESS_IPC.result, { requestId: sourceId, result })
+    work.resolve({ ok: true, value: { results: [result] } })
+    expect(await pending).toEqual(response)
+    publish?.(result)
+    expect(send).toHaveBeenCalledOnce()
+    dispose()
+  })
+
+  it.each(['same-URL reload', 'same-URL commit', 'URL changed', 'frame replaced', 'frame destroyed', 'window destroyed', 'disposed', 'terminal rejection', 'send throws'] as const)(
+    'isolates a pending progress callback after %s', async cause => {
+      const row = { nodeId, status: 'timeout', delayMs: null } as const
+      const work = deferred<Awaited<ReturnType<ManagerApi['pingNodes']>>>()
+      const pingNodes = vi.fn<ManagerApi['pingNodes']>(() => work.promise)
+      const { origin, handlers, dispose } = register(mockApi({ pingNodes }))
+      const frame = origin.senderFrame!
+      const pending = handlers.get(PING_NODES_PROGRESS_IPC.invoke)!(origin, { requestId: sourceId, request: { expectedRevision: 7, nodeIds: [nodeId] } })
+      const [, publish] = pingNodes.mock.calls[0]
+      if (cause === 'same-URL reload') origin.sender.emit('did-start-navigation', { isMainFrame: true })
+      if (cause === 'same-URL commit') origin.sender.emit('did-navigate')
+      if (cause === 'URL changed') Object.assign(frame, { url: `${documentUrl}#other` })
+      if (cause === 'frame replaced') Object.assign(origin.sender, { mainFrame: trustedEvent().senderFrame })
+      if (cause === 'frame destroyed') vi.mocked(frame.isDestroyed).mockReturnValue(true)
+      if (cause === 'window destroyed') vi.mocked(origin.sender.isDestroyed).mockReturnValue(true)
+      if (cause === 'disposed') dispose()
+      if (cause === 'send throws') vi.mocked(frame.send).mockImplementationOnce(() => { throw new Error('frame send failed') })
+      if (cause === 'terminal rejection') {
+        work.reject(new Error('synthetic failure'))
+        expect(await pending).toMatchObject(internal)
+      }
+      expect(() => publish?.(row)).not.toThrow()
+      expect(frame.send).toHaveBeenCalledTimes(cause === 'send throws' ? 1 : 0)
+      if (cause !== 'terminal rejection') {
+        const reply = { ok: true, value: { results: [row] } } as const
+        work.resolve({ ok: true, value: { results: [row] } })
+        expect(await pending).toEqual(reply)
+      }
+      if (cause !== 'disposed') dispose()
+      expect(origin.sender.listenerCount('did-start-navigation')).toBe(0)
+      expect(handlers.size).toBe(0)
+    },
+  )
 
   it('only dispatches strict move requests from the trusted frame and rejects apply data on move', async () => {
     const request = { expectedRevision: 0, bindingId: sourceId, anchorId: nodeId, position: 'before' } as const
@@ -237,5 +323,51 @@ describe('narrow main-process IPC boundary', () => {
       ['manager:ping-nodes', ping], ['manager:get-state', {}], ['manager:get-standalone', {}], ['manager:manage-standalone', tray],
       ['manager:set-subscription-route', route], ['manager:move-binding', move],
     ])
+  })
+
+  it('isolates preload observers by request ID and removes the listener after success and rejection', async () => {
+    vi.resetModules()
+    await import('../../../src/preload/index.js')
+    const [, api] = electron.exposeInMainWorld.mock.calls.at(-1)!
+    const firstReply = deferred<unknown>(), secondReply = deferred<unknown>()
+    electron.invoke.mockClear().mockReturnValueOnce(firstReply.promise).mockReturnValueOnce(secondReply.promise)
+    const firstObserver = vi.fn<(row: NodePingResultDto) => void>(() => { throw new Error('sync observer failure') })
+    const secondObserver = vi.fn(async () => { throw new Error('async observer failure') })
+    const request = { expectedRevision: 3, nodeIds: [nodeId] }
+    const first = api.pingNodes(request, firstObserver)
+    const second = api.pingNodes(request, secondObserver)
+    expect(electron.invoke).toHaveBeenCalledTimes(2)
+    const [[firstChannel, firstPacket], [secondChannel, secondPacket]] = electron.invoke.mock.calls
+    expect(firstChannel).toBe(PING_NODES_PROGRESS_IPC.invoke)
+    expect(secondChannel).toBe(PING_NODES_PROGRESS_IPC.invoke)
+    expect(firstPacket).toEqual({ requestId: expect.any(String), request })
+    expect(secondPacket).toEqual({ requestId: expect.any(String), request })
+    const firstId = (firstPacket as { requestId: string }).requestId
+    const secondId = (secondPacket as { requestId: string }).requestId
+    expect(firstId).not.toBe(secondId)
+    expect(electron.on).toHaveBeenCalledOnce()
+    const [channel, receive] = electron.on.mock.calls[0]
+    expect(channel).toBe(PING_NODES_PROGRESS_IPC.result)
+    const privateEvent = { sender: 'never expose this' }
+    const result = { nodeId, status: 'ok', delayMs: 20 } as const
+    receive(privateEvent, null)
+    receive(privateEvent, { requestId: sourceId, result })
+    receive(privateEvent, { requestId: firstId, result: { ...result, nodeId: sourceId } })
+    expect(firstObserver).not.toHaveBeenCalled()
+    receive(privateEvent, { requestId: firstId, result })
+    receive(privateEvent, { requestId: firstId, result })
+    expect(firstObserver).toHaveBeenCalledExactlyOnceWith(result)
+    expect(secondObserver).not.toHaveBeenCalled()
+    const reply = { ok: true, value: { results: [result] } }
+    firstReply.resolve(reply)
+    expect(await first).toEqual(reply)
+    expect(electron.removeListener).not.toHaveBeenCalled()
+    receive(privateEvent, { requestId: secondId, result })
+    expect(secondObserver).toHaveBeenCalledExactlyOnceWith(result)
+    secondReply.reject(new Error('IPC rejected'))
+    await expect(second).rejects.toThrow('IPC rejected')
+    expect(electron.removeListener).toHaveBeenCalledExactlyOnceWith(PING_NODES_PROGRESS_IPC.result, receive)
+    receive(privateEvent, { requestId: secondId, result })
+    expect(secondObserver).toHaveBeenCalledOnce()
   })
 })

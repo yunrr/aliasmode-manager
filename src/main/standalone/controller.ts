@@ -480,7 +480,7 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
     })
   }
 
-  const pingNodes: ManagerApi['pingNodes'] = async (input) => {
+  const pingNodes: ManagerApi['pingNodes'] = async (input, onResult) => {
     let parsed
     try { parsed = ManagerApiSchemas.pingNodes.request.safeParse(input) }
     catch { return deniedPing('invalid') }
@@ -505,7 +505,7 @@ export function createStandaloneController(options: ControllerOptions): Pick<Man
         const lifetime = AbortSignal.any(signals)
         lifetime.throwIfAborted()
         const value = await ping({
-          core, nodeIds, activePorts: supervised?.ports ?? [], signal: lifetime,
+          core, nodeIds, activePorts: supervised?.ports ?? [], signal: lifetime, onResult,
           read: current => authorized(current, expectedRevision),
         })
         lifetime.throwIfAborted()

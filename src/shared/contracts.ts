@@ -239,6 +239,17 @@ export const NodePingBatchDtoSchema = z.strictObject({
   results: z.array(NodePingResultDtoSchema).min(1).max(MAX_NODES),
 }).refine(({ results }) => distinctIds(results.map(({ nodeId }) => nodeId)))
 
+// Transport envelopes are used only by the fixed progress IPC pair, not ManagerApi callers.
+export const PingNodesProgressRequestSchema = z.strictObject({
+  requestId: UUIDSchema,
+  request: PingNodesRequestSchema,
+})
+export const PingNodesProgressEventSchema = z.strictObject({
+  requestId: UUIDSchema,
+  result: NodePingResultDtoSchema,
+})
+
+export type PingNodesProgressEvent = z.infer<typeof PingNodesProgressEventSchema>
 export type PingNodesRequest = z.infer<typeof PingNodesRequestSchema>
 export type NodePingResultDto = z.infer<typeof NodePingResultDtoSchema>
 export type NodePingBatchDto = z.infer<typeof NodePingBatchDtoSchema>
@@ -325,7 +336,7 @@ export interface ManagerApi {
   selectNode(request: z.infer<typeof ManagerApiSchemas.selectNode.request>): Promise<ApiResult<BindingMutationDto>>
   deleteBinding(request: z.infer<typeof ManagerApiSchemas.deleteBinding.request>): Promise<ApiResult<BindingMutationDto>>
   moveBinding(request: z.infer<typeof ManagerApiSchemas.moveBinding.request>): Promise<ApiResult<ManagerStateDto>>
-  pingNodes(request: PingNodesRequest): Promise<ApiResult<NodePingBatchDto>>
+  pingNodes(request: PingNodesRequest, onResult?: (result: NodePingResultDto) => void): Promise<ApiResult<NodePingBatchDto>>
   saveSubscription(request: SaveSubscriptionRequest): Promise<ApiResult<ManagerStateDto>>
   deleteSubscription(request: DeleteSubscriptionRequest): Promise<ApiResult<ManagerStateDto>>
   updateSubscriptions(request: UpdateSubscriptionsRequest): Promise<ApiResult<SubscriptionUpdateDto>>

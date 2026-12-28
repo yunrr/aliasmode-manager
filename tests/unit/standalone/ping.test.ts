@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createStandaloneController } from '../../../src/main/standalone/controller.js'
 import type { PingProbe } from '../../../src/main/standalone/ping-probe.js'
 import type { CoreHost, OwnedCore, PingHost } from '../../../src/main/standalone/windows.js'
-import { ManagerApiSchemas, type PingNodesRequest } from '../../../src/shared/contracts.js'
+import { ManagerApiSchemas, type NodePingResultDto, type PingNodesRequest } from '../../../src/shared/contracts.js'
 import { createInitialAppState, type AppState } from '../../../src/shared/state.js'
 
 const probe = vi.hoisted(() => vi.fn<PingProbe>())
@@ -107,6 +107,26 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     expect(await f.controller.getStandalone()).toMatchObject({ ok: true, value: { phase: 'running', ports: [ACTIVE_PORT], pendingChanges: true } })
   })
 
+  it('reports a completed probe while its earlier sibling is still pending and preserves final request order', async () => {
+    const f = fixture(2)
+    await f.controller.boot()
+    const slow = deferred<Awaited<ReturnType<PingProbe>>>()
+    const [slowId, fastId] = f.req().nodeIds
+    probe.mockReturnValueOnce(slow.promise).mockResolvedValueOnce({ status: 'failed', delayMs: null })
+    const onResult = vi.fn<(result: NodePingResultDto) => void>(() => { throw new Error('consumer failure') })
+    const pending = f.controller.pingNodes(f.req(), onResult)
+    try {
+      expect(await untilNextTurn(pending)).toBe('still pending')
+      expect(onResult.mock.calls).toEqual([[{ nodeId: fastId, status: 'failed', delayMs: null }]])
+      expect(f.temporaries[0].handle.stop).not.toHaveBeenCalled()
+    } finally { slow.resolve(ok) }
+    expect(await pending).toEqual({ ok: true, value: { results: [
+      { nodeId: slowId, ...ok }, { nodeId: fastId, status: 'failed', delayMs: null },
+    ] } })
+    expect(onResult).toHaveBeenLastCalledWith({ nodeId: slowId, ...ok })
+    expect(f.temporaries[0].handle.stop).toHaveBeenCalledOnce()
+  })
+
   it('bisects only rejected plans, waits for sibling cleanup, and keeps request order', async () => {
     const f = fixture(4, { running: true, configCheck: true })
     await f.controller.boot()
@@ -120,9 +140,11 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       plan.config.includes(`am_node_${rejected.id}`) ? 'rejected' : 'valid')
     probe.mockResolvedValueOnce({ status: 'ok', delayMs: 8 }).mockResolvedValueOnce({ status: 'timeout', delayMs: null })
 
-    const pending = f.controller.pingNodes(f.req(firstGood.id, rejected.id, bound.id, lastGood.id))
+    const onResult = vi.fn<(result: NodePingResultDto) => void>()
+    const pending = f.controller.pingNodes(f.req(firstGood.id, rejected.id, bound.id, lastGood.id), onResult)
     try {
       expect(await untilNextTurn(stopping.promise)).toBeUndefined()
+      expect(onResult).toHaveBeenCalledExactlyOnceWith({ nodeId: firstGood.id, status: 'ok', delayMs: 8 })
       expect(f.checkPingConfig.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([4, 2, 1])
       expect(f.host.launch).toHaveBeenCalledTimes(2) // normal + first valid child
       expect(await untilNextTurn(pending)).toBe('still pending')
@@ -133,6 +155,12 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       { nodeId: bound.id, status: 'timeout', delayMs: null },
       { nodeId: lastGood.id, ...ok },
     ] } })
+    expect(onResult.mock.calls.flat()).toEqual([
+      { nodeId: firstGood.id, status: 'ok', delayMs: 8 },
+      { nodeId: rejected.id, status: 'failed', delayMs: null },
+      { nodeId: bound.id, status: 'timeout', delayMs: null },
+      { nodeId: lastGood.id, ...ok },
+    ])
     const checks = f.checkPingConfig.mock.calls
     expect(checks.map(([, plan]) => plan.ports.length)).toEqual([4, 2, 1, 1, 2])
     for (const [i, launch] of f.host.launch.mock.calls.slice(1).entries()) {
@@ -275,7 +303,8 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     })
     first.handle.stop.mockImplementationOnce(async () => { stopping.resolve(); await releaseStop.promise; first.exit() })
     f.host.launch.mockResolvedValueOnce(first.handle)
-    const measuring = f.controller.pingNodes(f.req())
+    const onResult = vi.fn<(result: NodePingResultDto) => void>()
+    const measuring = f.controller.pingNodes(f.req(), onResult)
     try {
       expect(await untilNextTurn(entered.promise)).toBeUndefined()
       expect(probe).toHaveBeenCalledTimes(8)
@@ -285,10 +314,13 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       releaseProbe.resolve()
       expect(await untilNextTurn(stopping.promise)).toBeUndefined()
       expect(probe).toHaveBeenCalledTimes(64)
+      expect(onResult.mock.calls.flat()).toEqual(f.req().nodeIds.slice(0, 64).map(nodeId => ({ nodeId, ...ok })))
       expect(f.host.launch).toHaveBeenCalledOnce()
       expect(await untilNextTurn(measuring)).toBe('still pending')
     } finally { releaseProbe.resolve(); releaseStop.resolve() }
     expect(await measuring).toMatchObject({ ok: true, value: { results: f.req().nodeIds.map(nodeId => ({ nodeId, ...ok })) } })
+    expect(onResult).toHaveBeenCalledTimes(65)
+    expect(onResult).toHaveBeenLastCalledWith({ nodeId: f.req().nodeIds[64], ...ok })
     expect(f.host.launch.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([64, 1])
     expect(peak).toBe(8)
     expect(first.handle.alive()).toBe(false)
@@ -326,7 +358,9 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     const temporary = owner()
     temporary.handle.stop.mockImplementationOnce(async () => { f.state.revision++; temporary.exit() })
     f.host.launch.mockResolvedValueOnce(temporary.handle)
-    expect(await f.controller.pingNodes(f.req())).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    const onResult = vi.fn<(result: NodePingResultDto) => void>()
+    expect(await f.controller.pingNodes(f.req(), onResult)).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    expect(onResult).toHaveBeenCalledExactlyOnceWith({ nodeId: f.state.nodes[0].id, ...ok })
     expect(probe).toHaveBeenCalledOnce()
     expect(temporary.handle.stop).toHaveBeenCalledOnce()
   })

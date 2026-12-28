@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url'
 import { basename, join, resolve } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { safeError, type ApiResult } from '../../../src/shared/contracts.js'
-import { IPC_CHANNELS } from '../../../src/shared/ipc-channels.js'
+import { IPC_CHANNELS, PING_NODES_PROGRESS_IPC } from '../../../src/shared/ipc-channels.js'
 import type { StandalonePreferences } from '../../../src/main/standalone/preferences.js'
 import type { OwnedCore } from '../../../src/main/standalone/windows.js'
 import type { SubscriptionLoader, SubscriptionPayload } from '../../../src/main/subscriptions/import.js'
@@ -11,7 +11,7 @@ import type { AppState } from '../../../src/shared/state.js'
 import { deferred, id, payload, seed, url } from './fixture.js'
 
 interface FakeWindow {
-  webContents: { mainFrame: { url: string }; destroyed: boolean }
+  webContents: { mainFrame: { url: string; send: ReturnType<typeof vi.fn> }; destroyed: boolean }
   close(): void
   isDestroyed(): boolean
 }
@@ -44,10 +44,16 @@ vi.mock('electron', async () => {
       getPath: () => resolve('.runtime', 'synthetic-app'), getAppPath: () => resolve('.runtime', 'synthetic-app'),
     },
     BrowserWindow: class extends EventEmitter {
-      webContents = {
-        setWindowOpenHandler: mock.setWindowOpenHandler, on: mock.onWebContents,
-        mainFrame: { url: pathToFileURL(rendererPath).href }, destroyed: false,
-      }
+      webContents = new class extends EventEmitter {
+        setWindowOpenHandler = mock.setWindowOpenHandler
+        mainFrame = { url: pathToFileURL(rendererPath).href, send: vi.fn(), detached: false, isDestroyed: () => this.destroyed }
+        destroyed = false
+        isDestroyed() { return this.destroyed }
+        override on(name: string, listener: (...args: unknown[]) => void) {
+          mock.onWebContents(name, listener)
+          return super.on(name, listener)
+        }
+      }()
       constructor(options: { icon: string; webPreferences: unknown }) {
         super()
         mock.windows.push(this)
@@ -178,7 +184,7 @@ it('boots the real main entry with only the new business store and unchanged pre
     callback({ preventDefault }, `${pathToFileURL(rendererPath).href}?demo=1`)
     expect(preventDefault).toHaveBeenCalledTimes(1)
   }
-  expect(mock.handle.mock.calls.map(([channel]) => channel).sort()).toEqual(Object.values(IPC_CHANNELS).sort())
+  expect(mock.handle.mock.calls.map(([channel]) => channel).sort()).toEqual([...Object.values(IPC_CHANNELS), PING_NODES_PROGRESS_IPC.invoke].sort())
   expect(await invoke(IPC_CHANNELS.getState, {})).toEqual({ ok: true, value: { revision: 0, sources: [], nodes: [], portBindings: [] } })
   expect(mock.state).toBeNull()
   expect(mock.saveState).not.toHaveBeenCalled()
@@ -333,7 +339,7 @@ it('destroys the opted-in renderer and binds native consent only to its originat
   initial.close()
   expect(initial.webContents.destroyed).toBe(true)
   expect(mock.handlers.size).toBe(0)
-  expect(mock.removeHandler.mock.calls.map(([channel]) => channel).sort()).toEqual(Object.values(IPC_CHANNELS).sort())
+  expect(mock.removeHandler.mock.calls.map(([channel]) => channel).sort()).toEqual([...Object.values(IPC_CHANNELS), PING_NODES_PROGRESS_IPC.invoke].sort())
   expect(mock.quit).not.toHaveBeenCalled()
   mock.events.get('second-instance')?.()
   mock.events.get('activate')?.()
@@ -773,6 +779,37 @@ it('measures a single node directly through trusted desktop IPC without a native
   expect(mock.saveState).not.toHaveBeenCalled()
 })
 
+it('forwards the fast node over desktop IPC before the slow sibling or final promise has completed', async () => {
+  mock.preferences = { core, closeToTray: false }
+  mock.state = seed()
+  const slow = deferred<{ status: 'ok'; delayMs: number }>()
+  let alive = true
+  const stop = vi.fn(async () => { alive = false })
+  mock.launch.mockResolvedValueOnce({ alive: () => alive, supervisionLost: new AbortController().signal, stop })
+  mock.probe.mockReturnValueOnce(slow.promise).mockResolvedValueOnce({ status: 'timeout', delayMs: null })
+  await import('../../../src/main/index.js')
+  await ready()
+  const requestId = id(9)
+  const send = mock.windows[0].webContents.mainFrame.send
+  const settled = vi.fn()
+  const pending = invoke(PING_NODES_PROGRESS_IPC.invoke, { requestId, request: { ...ping, nodeIds: [id(2), id(3)] } })
+    .then(reply => { settled(); return reply })
+  const fast = { nodeId: id(3), status: 'timeout', delayMs: null }
+  try {
+    await vi.waitFor(() => expect(send).toHaveBeenCalledExactlyOnceWith(PING_NODES_PROGRESS_IPC.result, { requestId, result: fast }))
+    expect(settled).not.toHaveBeenCalled()
+    expect(stop).not.toHaveBeenCalled()
+    expect(await invoke(IPC_CHANNELS.pingNodes, ping)).toMatchObject({ ok: false, error: { code: 'BUSY' } })
+  } finally { slow.resolve({ status: 'ok', delayMs: 34 }) }
+  const slowRow = { nodeId: id(2), status: 'ok', delayMs: 34 }
+  expect(await pending).toEqual({ ok: true, value: { results: [slowRow, fast] } })
+  expect(send.mock.calls).toEqual([
+    [PING_NODES_PROGRESS_IPC.result, { requestId, result: fast }],
+    [PING_NODES_PROGRESS_IPC.result, { requestId, result: slowRow }],
+  ])
+  expect(stop).toHaveBeenCalledOnce()
+})
+
 it('cancels an in-flight Ping on tray close and never returns its late result to the reopened renderer', async () => {
   mock.preferences = { core, closeToTray: true }
   mock.state = seed()
@@ -786,7 +823,7 @@ it('cancels an in-flight Ping on tray close and never returns its late result to
   await ready()
   const initial = mock.windows[0]
   const settled = vi.fn()
-  const measuring = invoke(IPC_CHANNELS.pingNodes, ping).then(reply => { settled(); return reply })
+  const measuring = invoke(PING_NODES_PROGRESS_IPC.invoke, { requestId: id(8), request: ping }).then(reply => { settled(); return reply })
   try {
     await vi.waitFor(() => expect(mock.probe).toHaveBeenCalledTimes(1))
     const signal: AbortSignal = mock.probe.mock.calls[0][1]
@@ -808,9 +845,13 @@ it('cancels an in-flight Ping on tray close and never returns its late result to
     const reopenedStop = vi.fn(async () => { reopenedAlive = false })
     mock.launch.mockResolvedValueOnce({ alive: () => reopenedAlive, supervisionLost: new AbortController().signal, stop: reopenedStop })
     mock.probe.mockResolvedValueOnce({ status: 'ok', delayMs: 42 })
-    const reopened = invoke(IPC_CHANNELS.pingNodes, ping)
+    const reopenedId = id(9)
+    const reopened = invoke(PING_NODES_PROGRESS_IPC.invoke, { requestId: reopenedId, request: ping })
     late.resolve({ status: 'ok', delayMs: 399 })
-    expect(await reopened).toEqual({ ok: true, value: { results: [{ nodeId: id(2), status: 'ok', delayMs: 42 }] } })
+    const result = { nodeId: id(2), status: 'ok', delayMs: 42 }
+    expect(await reopened).toEqual({ ok: true, value: { results: [result] } })
+    expect(initial.webContents.mainFrame.send).not.toHaveBeenCalled()
+    expect(mock.windows[1].webContents.mainFrame.send).toHaveBeenCalledExactlyOnceWith(PING_NODES_PROGRESS_IPC.result, { requestId: reopenedId, result })
     expect(reopenedStop).toHaveBeenCalledTimes(1)
     expect(settled).toHaveBeenCalledTimes(1)
   } finally { cleanup.resolve(undefined); late.resolve({ status: 'ok', delayMs: 399 }) }

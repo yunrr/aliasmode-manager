@@ -75,17 +75,17 @@ function listenerBindingsChanged(before: AppState, after: AppState): boolean {
   })
 }
 
-function validated<I, O>(
+function validated<I, O, Args extends unknown[]>(
   contract: { request: z.ZodType<I>; response: z.ZodType<ApiResult<O>> },
-  work: (request: I) => Promise<ApiResult<O>>,
+  work: (request: I, ...args: Args) => Promise<ApiResult<O>>,
 ) {
-  return async (input: unknown): Promise<ApiResult<O>> => {
+  return async (input: unknown, ...args: Args): Promise<ApiResult<O>> => {
     let request
     try { request = contract.request.safeParse(input) }
     catch { return failure('INVALID_REQUEST', 'validation') }
     if (!request.success) return failure('INVALID_REQUEST', 'validation')
     try {
-      const result = contract.response.safeParse(await work(request.data))
+      const result = contract.response.safeParse(await work(request.data, ...args))
       return result.success ? result.data : internal()
     } catch { return internal() }
   }
@@ -166,6 +166,13 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
     })
   }
 
+  const runPing = exclusive(async ([request, onResult]: Parameters<ManagerApi['pingNodes']>) => {
+    const result = onResult === undefined ? await standalone.pingNodes(request) : await standalone.pingNodes(request, onResult)
+    if (result.ok && (result.value.results.length !== request.nodeIds.length ||
+      result.value.results.some(({ nodeId }, index) => nodeId !== request.nodeIds[index]))) return internal()
+    return result
+  })
+
   const getState = validated(ManagerApiSchemas.getState, async () => ({ ok: true, value: toManagerStateDto(await repository.read()) }))
   const getStandalone = validated(ManagerApiSchemas.getStandalone, () => phase === 'open' ? standalone.getStandalone() : Promise.resolve(notReady()))
   const api: ManagerApi = {
@@ -183,12 +190,7 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
     deleteSubscription: validated(ManagerApiSchemas.deleteSubscription, exclusive((request, signal) => catalog.deleteSubscription(request, signal))),
     updateSubscriptions: validated(ManagerApiSchemas.updateSubscriptions, exclusive((request, signal) => catalog.updateSubscriptions(request, signal))),
     setSubscriptionRoute: validated(ManagerApiSchemas.setSubscriptionRoute, exclusive((request, signal) => catalog.setSubscriptionRoute(request, signal))),
-    pingNodes: validated(ManagerApiSchemas.pingNodes, exclusive(async request => {
-      const result = await standalone.pingNodes(request)
-      if (result.ok && (result.value.results.length !== request.nodeIds.length ||
-        result.value.results.some(({ nodeId }, index) => nodeId !== request.nodeIds[index]))) return internal()
-      return result
-    })),
+    pingNodes: validated(ManagerApiSchemas.pingNodes, (...args: Parameters<ManagerApi['pingNodes']>) => runPing(args)),
   }
 
   return {
