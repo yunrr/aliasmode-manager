@@ -2,7 +2,14 @@
 setlocal DisableDelayedExpansion
 set "ERRORLEVEL="
 set "ALIASMODE_SCRIPT=%~f0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -STA -Command "try { $parts = [IO.File]::ReadAllText($env:ALIASMODE_SCRIPT, [Text.Encoding]::UTF8) -split '(?m)^# PowerShell payload\r?$', 2; if ($parts.Count -ne 2) { throw 'Missing payload' }; & ([scriptblock]::Create($parts[1])); exit 0 } catch { [Console]::Error.WriteLine('Unable to run the AliasMode launcher.'); exit 1 }"
+set "ALIASMODE_PWSH=%ProgramFiles%\PowerShell\7\pwsh.exe"
+if not exist "%ALIASMODE_PWSH%" for %%P in (pwsh.exe) do set "ALIASMODE_PWSH=%%~$PATH:P"
+if not defined ALIASMODE_PWSH (
+    >&2 echo PowerShell 7 or later is required. Install it or add pwsh.exe to PATH.
+    pause
+    exit /b 1
+)
+"%ALIASMODE_PWSH%" -NoLogo -NoProfile -STA -Command "if ($PSVersionTable.PSVersion.Major -lt 7) { [Console]::Error.WriteLine('PowerShell 7 or later is required.'); exit 1 }; try { $parts = [IO.File]::ReadAllText($env:ALIASMODE_SCRIPT, [Text.Encoding]::UTF8) -split '(?m)^# PowerShell payload\r?$', 2; if ($parts.Count -ne 2) { throw 'Missing payload' }; & ([scriptblock]::Create($parts[1])); exit 0 } catch { [Console]::Error.WriteLine('Unable to run the AliasMode launcher.'); exit 1 }"
 set "ALIASMODE_EXIT=%ERRORLEVEL%"
 if "%ALIASMODE_EXIT%"=="0" exit /b 0
 pause
