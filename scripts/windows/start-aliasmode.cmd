@@ -9,7 +9,7 @@ if not defined ALIASMODE_PWSH (
     pause
     exit /b 1
 )
-"%ALIASMODE_PWSH%" -NoLogo -NoProfile -STA -Command "if ($PSVersionTable.PSVersion.Major -lt 7) { [Console]::Error.WriteLine('PowerShell 7 or later is required.'); exit 1 }; try { $parts = [IO.File]::ReadAllText($env:ALIASMODE_SCRIPT, [Text.Encoding]::UTF8) -split '(?m)^# PowerShell payload\r?$', 2; if ($parts.Count -ne 2) { throw 'Missing payload' }; & ([scriptblock]::Create($parts[1])); exit 0 } catch { [Console]::Error.WriteLine('Unable to run the AliasMode launcher.'); exit 1 }"
+"%ALIASMODE_PWSH%" -NoLogo -NoProfile -STA -Command "if ($PSVersionTable.PSVersion.Major -lt 7) { [Console]::Error.WriteLine('PowerShell 7 or later is required.'); exit 1 }; try { $parts = [IO.File]::ReadAllText($env:ALIASMODE_SCRIPT, [Text.Encoding]::UTF8) -split '(?m)^# PowerShell payload\r?$', 2; if ($parts.Count -ne 2) { throw 'Missing payload' }; & ([scriptblock]::Create($parts[1])); Start-Sleep -Seconds 3; exit 0 } catch { [Console]::Error.WriteLine('Unable to run the AliasMode launcher.'); exit 1 }"
 set "ALIASMODE_EXIT=%ERRORLEVEL%"
 if "%ALIASMODE_EXIT%"=="0" exit /b 0
 pause
@@ -66,7 +66,7 @@ function Start-RegisteredApp($name, $entry) {
 try {
     $managerRunning = Test-AppRunning 'AliasMode Manager'
     $aliasRunning = Test-AppRunning 'AliasMode'
-    if ($managerRunning -and $aliasRunning) { exit 0 }
+    if ($managerRunning -and $aliasRunning) { return }
 
     try {
         $shell = New-Object -ComObject Shell.Application
@@ -99,7 +99,7 @@ try {
 
     Start-RegisteredApp 'AliasMode Manager' $managerEntry
     Start-RegisteredApp 'AliasMode' $aliasEntry
-    exit 0
+    return
 } catch {
     if ($_.FullyQualifiedErrorId -eq $_.Exception.Message) {
         [Console]::Error.WriteLine($_.Exception.Message)
