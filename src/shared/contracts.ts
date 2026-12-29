@@ -13,6 +13,35 @@ export const PortSchema = z.number().int().min(1).max(65_535)
 export const DateTimeSchema = z.string().datetime({ offset: true })
 export const SourceStatusSchema = z.enum(['present', 'missing', 'ambiguous'])
 export const MaterializationStatusSchema = z.enum(['supported', 'unsupported'])
+
+const MaterializationFieldSchema = z.enum([
+  'name', 'type', 'server', 'port', 'network', 'dialer-proxy', 'interface-name', 'routing-mark',
+  'uuid', 'alterId', 'cipher', 'encryption', 'global-padding', 'authenticated-length',
+  'udp', 'packet-encoding', 'packet-addr', 'xudp',
+  'tls', 'sni', 'servername', 'alpn', 'name-cert-verify', 'skip-cert-verify',
+  'certificate', 'private-key', 'fingerprint', 'client-fingerprint', 'ech-opts', 'reality-opts',
+  'smux', 'http-opts', 'h2-opts', 'plugin', 'plugin-opts',
+  'ws-path', 'ws-headers', 'ws-opts', 'ws-opts.path', 'ws-opts.headers',
+  'ws-opts.max-early-data', 'ws-opts.early-data-header-name',
+  'ws-opts.v2ray-http-upgrade', 'ws-opts.v2ray-http-upgrade-fast-open',
+  'grpc-opts', 'grpc-opts.grpc-service-name', 'grpc-opts.grpc-user-agent',
+  'grpc-opts.ping-interval', 'grpc-opts.max-connections', 'grpc-opts.min-streams', 'grpc-opts.max-streams',
+  // Known VMess spellings and options that may be named in diagnostics.
+  'alter-id', 'alterid', 'serverName', 'tls-hostname', 'udp-over-tcp', 'flow',
+  'shadow-tls-opts', 'restls-opts', 'jls-opts', 'tlsmirror-opts', 'mekya-opts', 'mkcp-opts',
+])
+
+const MaterializationIssueSchema = z.strictObject({
+  code: z.enum(['unsupportedField', 'invalidField', 'unsupportedProtocol', 'invalidEndpoint', 'dependency', 'conflict']),
+  field: MaterializationFieldSchema.optional(),
+})
+
+export type MaterializationIssue = z.infer<typeof MaterializationIssueSchema>
+
+export function safeMaterializationField(key: string): MaterializationIssue['field'] {
+  return MaterializationFieldSchema.options.find((field) => field === key)
+}
+
 export const SubscriptionNameSchema = z.string().min(1).max(128).refine((value) => value.trim().length > 0)
 
 const SubscriptionAutoUpdateMinutesSchema = z.union([z.literal(0), z.number().int().min(15).max(10_080)])
@@ -159,6 +188,7 @@ export const NodeDtoSchema = z.strictObject({
   protocol: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,127}$/i).transform((protocol) => safeDisplayText(protocol, '') || null).nullable(),
   sourceStatus: SourceStatusSchema,
   materializationStatus: MaterializationStatusSchema,
+  materializationIssue: MaterializationIssueSchema.optional(),
   boundPortCount: z.number().int().min(0).max(MAX_BINDINGS),
 })
 

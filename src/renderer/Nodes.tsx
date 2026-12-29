@@ -2,7 +2,7 @@ import { useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { CircleAlert, Folder, Layers3, Search } from 'lucide-react'
 import type { ManagerStateDto, SourceDto } from '../shared/contracts'
-import { useNodeSearch, type PickerNode } from './model'
+import { nodeIssueText, useNodeSearch, type PickerNode } from './model'
 import { BatchPing, PingControl } from './NodePing'
 import { NodeSortHeader } from './NodeSortHeader'
 import type { NodePing } from './node-ping'
@@ -26,6 +26,13 @@ export function NodeIdentity({ node }: { node: PickerNode }) {
 }
 
 export function NodeCondition({ node }: { node: PickerNode }) {
+  const issue = nodeIssueText(node)
+  if (issue) return <div className="node-state node-state-detailed" title={issue.title}>
+    <span className="warning-text" aria-hidden="true">{issue.label}</span>
+    {issue.field && <span className="warning-text" aria-hidden="true">{issue.field}</span>}
+    <span className="sr-only">{issue.title}</span>
+  </div>
+
   return <div className="node-state" title={node.disabledReason ?? undefined}>
     <span className={node.disabledReason ? 'warning-text' : 'muted'}>{nodeConditionLabel(node)}</span>
   </div>

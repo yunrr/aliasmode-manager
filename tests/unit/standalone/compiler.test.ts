@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import { nodeIdentity } from '../../../src/main/catalog/identity.js'
-import { compileStandalone, createNodeSupport } from '../../../src/main/standalone/compiler.js'
+import { compileStandalone, createNodeIssue, createNodeSupport } from '../../../src/main/standalone/compiler.js'
+import { createFixedChains } from '../../../src/main/standalone/fixed-chain.js'
 import { firstHysteriaPort } from '../../../src/main/standalone/hysteria-ports.js'
 import { parseShareLink } from '../../../src/main/subscriptions/share-link.js'
 import type { AppState, NodeRecord, SourceRecord } from '../../../src/shared/state.js'
@@ -267,6 +268,141 @@ describe('standalone fixed egress from a v2 subscription snapshot (synthetic onl
     }
   })
 
+  it('preserves Mihomo VMess packet, certificate name and gRPC options', () => {
+    const { state, hop } = fixture()
+    hop.rawMapping = { name: hop.name, type: 'vmess', server: 'grpc.example.invalid', port: 443,
+      uuid: id(4, 1), cipher: 'auto', alterId: 0, network: 'grpc', tls: true, 'packet-addr': false, xudp: true,
+      'name-cert-verify': 'cert.example.invalid', 'grpc-opts': { 'grpc-service-name': 'synthetic.v1',
+        'ping-interval': 0, 'max-connections': 4, 'min-streams': 2, 'max-streams': 8 } }
+
+    expect(createNodeSupport(state)(hop.id)).toBe(true)
+    expect(configOf(state).proxies[0]).toEqual({ ...hop.rawMapping, name: `am_node_${hop.id}` })
+  })
+
+  it('projects legacy VMess WS onto modern options without mutating a bound dialer', () => {
+    const { state, entry, hop } = fixture()
+    const headers = Object.freeze({ Host: 'ws.example.invalid', 'X-Synthetic': 'wire value' })
+    const modern = Object.freeze({ 'max-early-data': 512, headers: { 'X-Synthetic': 'wire value', Host: 'ws.example.invalid' } })
+    const base = { name: hop.name, type: 'vmess', server: 'ws.example.invalid', port: 443,
+      uuid: id(4, 1), cipher: 'auto', alterId: 0, network: 'ws' }
+    hop.rawMapping = Object.freeze({ ...base, 'ws-path': '/tunnel?mode=ws', 'ws-headers': headers, 'ws-opts': modern })
+    const before = structuredClone(state)
+    const { proxies, listeners } = configOf(state)
+
+    expect(proxies[0]).toEqual({
+      ...base, name: `am_node_${hop.id}`, 'ws-opts': { ...modern, path: '/tunnel?mode=ws' },
+    })
+    expect(proxies.find(proxy => proxy.name === listeners[0].proxy)?.['dialer-proxy']).toBe(proxies[0].name)
+    expect(state).toEqual(before)
+    const chain = createFixedChains(state)(entry.id)
+    expect(typeof chain === 'string' ? chain : chain.proxy.dialer?.node).toBe(hop)
+
+    hop.rawMapping = { ...base, 'ws-opts': { ...modern, path: '/tunnel?mode=ws' } }
+    expect(configOf(state).proxies).toEqual(proxies)
+  })
+
+  it.each([
+    { field: 'packet-addr', value: 'false' }, { field: 'xudp', value: 1 }, { field: 'name-cert-verify', value: true },
+  ])('rejects weakly typed VMess $field', ({ field, value }) => {
+    const { state, entry } = fixture()
+    entry.rawMapping = { name: entry.name, type: 'vmess', server: 'vmess.example.invalid', port: 443,
+      uuid: id(4, 1), [field]: value }
+    expectBlocked(state, entry)
+    expect(createNodeIssue(state)(entry.id)).toEqual({ code: 'invalidField', field })
+  })
+
+  it.each(['ping-interval', 'max-connections', 'min-streams', 'max-streams'])(
+    'requires a nonnegative safe integer for VMess grpc-opts.%s', field => {
+      const { state, entry } = fixture()
+      const raw = { name: entry.name, type: 'vmess', server: 'grpc.example.invalid', port: 443,
+        uuid: id(4, 1), network: 'grpc' }
+      for (const value of [-1, 0.5, '5', false, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+        entry.rawMapping = { ...raw, 'grpc-opts': { [field]: value } }
+        expectBlocked(state, entry)
+        expect(createNodeIssue(state)(entry.id)).toEqual({ code: 'invalidField', field: `grpc-opts.${field}` })
+      }
+      entry.rawMapping = { ...raw, 'grpc-opts': { [field]: Number.MAX_SAFE_INTEGER } }
+      expect(createNodeIssue(state)(entry.id)).toBeUndefined()
+      expect(configOf(state).proxies[0]['grpc-opts']).toEqual({ [field]: Number.MAX_SAFE_INTEGER })
+    },
+  )
+
+  it('accepts legacy-only VMess WS and rejects malformed, conflicting or inactive aliases', () => {
+    const { state, entry, sibling } = fixture()
+    const base = { name: entry.name, type: 'vmess', server: 'ws.example.invalid', port: 443,
+      uuid: id(4, 1), network: 'ws' }
+    const headers = { Host: 'ws.example.invalid' }
+    const valid = { ...base, 'ws-path': '/edge', 'ws-headers': headers }
+    entry.rawMapping = valid
+    expect(configOf(state).proxies[0]).toEqual({
+      ...base, name: `am_node_${entry.id}`, 'ws-opts': { path: '/edge', headers },
+    })
+    for (const { extra, code, field } of [
+      { extra: { network: 'tcp' }, code: 'unsupportedField', field: 'ws-path' },
+      { extra: { 'ws-path': true }, code: 'invalidField', field: 'ws-path' },
+      { extra: { 'ws-path': '//synthetic.invalid' }, code: 'invalidField', field: 'ws-path' },
+      { extra: { 'ws-path': '/bad%xx' }, code: 'invalidField', field: 'ws-path' },
+      { extra: { 'ws-headers': { Host: ['synthetic.invalid'] } }, code: 'invalidField', field: 'ws-headers' },
+      { extra: { 'ws-headers': { 'X-Synthetic Header': 'dummy' } }, code: 'invalidField', field: 'ws-headers' },
+      { extra: { 'ws-headers': { 'X-Synthetic': 'dummy\r\nHost: elsewhere.invalid' } }, code: 'invalidField', field: 'ws-headers' },
+      { extra: { 'ws-headers': JSON.parse('{"__proto__":"dummy"}') }, code: 'invalidField', field: 'ws-headers' },
+      { extra: { 'ws-opts': false }, code: 'invalidField', field: 'ws-opts' },
+      { extra: { 'ws-opts': { path: '/different' } }, code: 'conflict', field: 'ws-opts.path' },
+      { extra: { 'ws-opts': { headers: { Host: 'different.example.invalid' } } }, code: 'conflict', field: 'ws-opts.headers' },
+    ]) {
+      entry.rawMapping = { ...valid, ...extra }
+      expectBlocked(state, entry)
+      expect(createNodeIssue(state)(entry.id)).toEqual({ code, field })
+    }
+    entry.rawMapping = valid
+    sibling.rawMapping['ws-path'] = '/legacy'
+    expectBlocked(state, sibling)
+    expect(createNodeIssue(state)(sibling.id)).toEqual({ code: 'unsupportedField', field: 'ws-path' })
+    delete sibling.rawMapping['ws-path']
+    expect(compileStandalone(state).ok).toBe(true)
+  })
+
+  it('reports safe issue paths and keeps dependency failures local to the chain', () => {
+    const { state, entry, hop, sibling } = fixture()
+    const original = hop.rawMapping
+    for (const { fields, issue } of [
+      { fields: { type: 'dummy-protocol' }, issue: { code: 'unsupportedProtocol' } },
+      { fields: { port: '443' }, issue: { code: 'invalidEndpoint', field: 'port' } },
+      { fields: { server: 'C:/synthetic/path' }, issue: { code: 'invalidEndpoint', field: 'server' } },
+      { fields: { certificate: './dummy.pem' }, issue: { code: 'unsupportedField', field: 'certificate' } },
+      { fields: { 'C:/synthetic/path': 'dummy' }, issue: { code: 'unsupportedField' } },
+      { fields: { 'ws-opts.path': 'dummy' }, issue: { code: 'unsupportedField' } },
+    ]) {
+      hop.rawMapping = { ...original, ...fields }
+      const reason = createNodeIssue(state)
+      expect(reason(entry.id)).toEqual({ code: 'dependency' })
+      expect(reason(hop.id)).toEqual(issue)
+      expect(reason(sibling.id)).toBeUndefined()
+      expectBlocked(state, entry)
+    }
+
+    hop.rawMapping = { ...original, name: 'Wrong raw name' }
+    expectBlocked(state, entry, invalid)
+    const invalidReason = createNodeIssue(state)
+    expect(invalidReason(hop.id)).toEqual({ code: 'invalidField' })
+    expect(invalidReason(entry.id)).toEqual({ code: 'dependency' })
+
+    hop.rawMapping = { ...original, 'dialer-proxy': 'Entry' }
+    expect(createNodeIssue(state)(entry.id)).toEqual({ code: 'dependency' })
+    expectBlocked(state, entry)
+    hop.rawMapping = original
+
+    const ws = sibling.rawMapping['ws-opts'] as Mapping
+    ws['certificate'] = './dummy.pem'
+    expect(createNodeIssue(state)(sibling.id)).toEqual({ code: 'unsupportedField', field: 'ws-opts' })
+    delete ws['certificate']
+    ws.headers = { 'X-Synthetic-Secret': { secret: './dummy.pem' } }
+    expect(createNodeIssue(state)(sibling.id)).toEqual({ code: 'invalidField', field: 'ws-opts.headers' })
+    ws.headers = { Host: 'ws.example.invalid' }
+    expect(createNodeIssue(state)(entry.id)).toBeUndefined()
+    expect(compileStandalone(state).ok).toBe(true)
+  })
+
   it('materializes a mixed set of share URI outbounds with exact listeners and no extra policy', () => {
     const s = source(1)
     const uuid = id(4, 1)
@@ -487,6 +623,37 @@ describe('standalone fixed egress from a v2 subscription snapshot (synthetic onl
     state.nodes.push(reserved)
     state.portBindings[0].nodeId = reserved.id
     expectBlocked(state, reserved)
+  })
+
+  it.each([
+    { name: 'dIrEcT', groups: [] },
+    { name: 'Shared', groups: [group('Shared', 'Caller')] },
+  ])('reports only the node’s own name conflict for $name', ({ name, groups }) => {
+    const subscription = source(1, groups)
+    const target = node(subscription, name)
+    const caller = node(subscription, 'Caller', { 'dialer-proxy': name })
+    const binding = { id: id(3, 1), nodeId: target.id, port: 21000, label: '' }
+    const state: AppState = {
+      schemaVersion: 2, revision: 0, sources: [subscription], nodes: [caller, target], portBindings: [binding],
+    }
+    const reason = createNodeIssue(state)
+    expect(reason(caller.id)).toEqual({ code: 'dependency' })
+    expect(reason(target.id)).toEqual({ code: 'conflict', field: 'name' })
+    expectBlocked(state, target)
+    expectBlocked({ ...state, portBindings: [{ ...binding, nodeId: caller.id }] }, caller)
+
+    for (const sourceStatus of ['missing', 'ambiguous'] as const) {
+      const unavailable = { ...state, nodes: [caller, { ...target, sourceStatus }] }
+      expect(createNodeIssue(unavailable)(target.id)).toEqual({ code: 'dependency' })
+    }
+
+    const renamed = node(subscription, 'Renamed')
+    const repaired = {
+      ...state, nodes: [node(subscription, 'Caller', { 'dialer-proxy': renamed.name }), renamed],
+      portBindings: [{ ...binding, nodeId: caller.id }],
+    }
+    expect(createNodeIssue(repaired)(renamed.id)).toBeUndefined()
+    expect(compileStandalone(repaired).ok).toBe(true)
   })
 
   it('rejects local name and ID conflicts only when reached, including a conflict between a node and selector', () => {

@@ -1,6 +1,6 @@
 import { NodeDtoSchema, PublicBindingDescriptionSchema, SourceDtoSchema, SubscriptionRouteSchema, safeDisplayText, type ManagerStateDto, type NodeDto } from '../../shared/contracts.js'
 import type { AppState } from '../../shared/state.js'
-import { createNodeSupport } from '../standalone/compiler.js'
+import { createNodeIssue } from '../standalone/compiler.js'
 
 export function toManagerStateDto(state: AppState): ManagerStateDto {
   const sourceCounts = new Map<string, number>()
@@ -18,12 +18,14 @@ export function toManagerStateDto(state: AppState): ManagerStateDto {
     ...(autoUpdateMinutes === undefined ? {} : { autoUpdateMinutes }),
   }))
   const sourcesById = new Map(sources.map((source) => [source.id, source.subscriptionName]))
-  const supports = createNodeSupport(state)
+  const getNodeIssue = createNodeIssue(state)
   const nodes = state.nodes.map(({ id, sourceId, name, rawMapping, sourceStatus }): NodeDto => {
     const protocol = typeof rawMapping.type === 'string' ? NodeDtoSchema.shape.protocol.safeParse(rawMapping.type) : undefined
+    const issue = getNodeIssue(id)
     return {
       id, sourceId, name: safeDisplayText(name, '节点名称已隐藏'), protocol: protocol?.success ? protocol.data : null,
-      sourceStatus, materializationStatus: supports(id) ? 'supported' : 'unsupported', boundPortCount: portCounts.get(id) ?? 0,
+      sourceStatus, materializationStatus: issue === undefined ? 'supported' : 'unsupported', boundPortCount: portCounts.get(id) ?? 0,
+      ...(sourceStatus === 'present' && issue !== undefined ? { materializationIssue: issue } : {}),
     }
   })
   const nodesById = new Map(nodes.map((node) => [node.id, node]))

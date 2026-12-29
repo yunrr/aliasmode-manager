@@ -2,7 +2,8 @@ import { act, fireEvent, render, renderHook, screen, within } from '@testing-lib
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { createDemoState } from '../../../src/renderer/demo'
-import { pickerNodes, type PickerNode } from '../../../src/renderer/model'
+import { NodeDtoSchema, type MaterializationIssue } from '../../../src/shared/contracts'
+import { nodeIssueText, pickerNodes, type PickerNode } from '../../../src/renderer/model'
 import { NodePicker } from '../../../src/renderer/NodePicker'
 import { Nodes } from '../../../src/renderer/Nodes'
 import type { NodePing } from '../../../src/renderer/node-ping'
@@ -22,6 +23,8 @@ function order(rows: PickerNode[], column: NodeSortColumn, direction: 'ascending
 }
 
 const ids = (...nodes: PickerNode[]) => nodes.map(node => node.id)
+const grpcIssue = { code: 'invalidField', field: 'grpc-opts.ping-interval' } satisfies MaterializationIssue
+const grpcIssueTitle = '字段无效（grpc-opts.ping-interval）。该配置字段的值或格式无效。请检查订阅配置或改选节点。'
 
 describe('shared node sort', () => {
   it('preserves the original order by default and sorts names and subscriptions naturally with stable ties', () => {
@@ -47,6 +50,13 @@ describe('shared node sort', () => {
     expect(order([a, ambiguous, unsupported, missing], 'condition', 'descending')).toEqual(ids(ambiguous, unsupported, a, missing))
   })
 
+  it('keeps the condition sort independent of explanatory details', () => {
+    const detailed = { ...unsupported, materializationIssue: grpcIssue }
+    const rows = [{ ...unsupported, id: third.id }, detailed, first, missing, ambiguous]
+    expect(order(rows, 'condition', 'ascending')).toEqual(ids(missing, first, rows[0], detailed, ambiguous))
+    expect(order(rows, 'condition', 'descending')).toEqual(ids(ambiguous, rows[0], detailed, first, missing))
+  })
+
   it('keeps invalid, pending, failed or missing latency below valid delays in either direction', () => {
     const [seventh, eighth] = fixture.slice(6)
     const rows = new Map<string, PingRow>([
@@ -66,6 +76,78 @@ describe('shared node sort', () => {
     expect(sorted).not.toBe(fixture)
     rerender({ rows: new Map([[first.id, pending]]) })
     expect(result.current.rows).toBe(sorted)
+  })
+})
+
+describe('node materialization reasons', () => {
+  const detailedNodes = [
+    { ...demo.nodes[5], materializationIssue: grpcIssue },
+    { ...demo.nodes[0], materializationStatus: 'unsupported' as const },
+    ...demo.nodes.slice(3, 5).map(node => ({ ...node, materializationIssue: grpcIssue })),
+  ]
+
+  it.each([
+    ['unsupportedField', '字段不支持'],
+    ['invalidField', '字段无效'],
+    ['unsupportedProtocol', '协议不支持'],
+    ['invalidEndpoint', '端点无效'],
+    ['dependency', '依赖不可用'],
+    ['conflict', '字段冲突'],
+  ] as const)('translates %s without requiring a field', (code, label) => {
+    expect(nodeIssueText({ ...unsupported, materializationIssue: { code } })).toEqual({
+      label,
+      field: undefined,
+      title: expect.stringContaining(`${label}。`),
+    })
+  })
+
+  it('shows a name conflict and safe guidance in the catalog and picker', () => {
+    const node = { ...demo.nodes[5], name: 'Synthetic collision', materializationIssue: { code: 'conflict', field: 'name' } } as const
+    const title = '名称冲突（name）。节点名称是保留名称，或与同一订阅中的节点或代理组重名。请检查订阅配置或改选节点。'
+    const inactivePing = { ...ping, eligible: new Set<string>() }
+    render(<Nodes state={{ ...demo, nodes: [node] }} ping={inactivePing} onSubscriptions={vi.fn()} />)
+    const cell = within(screen.getByRole('cell', { name: title }))
+    expect(cell.getByText('名称冲突')).toBeVisible()
+    expect(cell.getByTitle(title)).toBeInTheDocument()
+
+    render(<NodePicker binding={{ ...demo.portBindings[4], nodeId: null }} nodes={[node]} sources={demo.sources}
+      synthetic busy={false} blocked={false} ping={inactivePing} error={null}
+      onSelect={vi.fn()} onClose={vi.fn()} onRestoreFocus={vi.fn()} />)
+    const option = screen.getByRole('option', { name: name => name.includes(title) })
+    expect(within(option).getByText('名称冲突')).toBeVisible()
+    expect(within(option).getByTitle(title)).toBeInTheDocument()
+    expect(option).toHaveAttribute('aria-disabled', 'true')
+    expect(NodeDtoSchema.safeParse(node).success).toBe(true)
+  })
+
+  it('shows the compact reason, full tooltip and accessible text in the catalog', () => {
+    render(<Nodes state={{ ...demo, nodes: detailedNodes }} ping={{ ...ping, eligible: new Set() }} onSubscriptions={vi.fn()} />)
+    const cell = within(screen.getByRole('cell', { name: grpcIssueTitle }))
+    expect(cell.getByText('字段无效')).toBeVisible()
+    expect(cell.getByText('ping-interval')).toBeVisible()
+    expect(cell.getByTitle(grpcIssueTitle)).toBeInTheDocument()
+    expect(screen.getByRole('cell', { name: '来源正常 · 配置不支持' })).toBeVisible()
+    expect(screen.getByRole('cell', { name: '节点缺失 · 配置不支持' })).toBeVisible()
+    expect(screen.getByRole('cell', { name: '同源重名 · 配置不支持' })).toBeVisible()
+  })
+
+  it('announces the detailed reason in the picker and keeps affected options disabled', () => {
+    const onSelect = vi.fn()
+    render(<NodePicker binding={{ ...demo.portBindings[4], nodeId: null }} nodes={detailedNodes} sources={demo.sources}
+      synthetic busy={false} blocked={false} ping={{ ...ping, eligible: new Set() }} error={null}
+      onSelect={onSelect} onClose={vi.fn()} onRestoreFocus={vi.fn()} />)
+    const option = screen.getByRole('option', { name: name => name.includes(grpcIssueTitle) })
+    expect(within(option).getByText('字段无效')).toBeVisible()
+    expect(within(option).getByText('ping-interval')).toBeVisible()
+    expect(within(option).getByTitle(grpcIssueTitle)).toBeInTheDocument()
+    expect(option).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByRole('option', { name: /无法生成受支持的固定链路/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /节点已缺失/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /同源节点重名/ })).toBeInTheDocument()
+    fireEvent.click(option)
+    expect(option).toHaveAttribute('aria-selected', 'false')
+    expect(screen.getByRole('button', { name: '确认分配' })).toBeDisabled()
+    expect(onSelect).not.toHaveBeenCalled()
   })
 })
 

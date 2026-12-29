@@ -1,6 +1,7 @@
+import type { MaterializationIssue } from '../../shared/contracts.js'
 import type { AppState } from '../../shared/state.js'
 import { canonicalJson, fingerprint } from '../catalog/identity.js'
-import { createFixedChains, portNumber, type FixedProxy } from './fixed-chain.js'
+import { createFixedChainResolver, portNumber, type FixedProxy } from './fixed-chain.js'
 
 /** Contains credentials; main process and owned core stdin only. */
 export type StandalonePlan = { config: string; ports: number[]; fingerprint: string }
@@ -8,8 +9,17 @@ type Result = { ok: true; plan: StandalonePlan } | { ok: false; issue: 'empty' |
 
 /** Reuse for all node checks against the same draft snapshot. */
 export function createNodeSupport(state: AppState): (nodeId: string) => boolean {
-  const resolve = createFixedChains(state)
-  return nodeId => typeof resolve(nodeId) !== 'string'
+  const resolve = createFixedChainResolver(state)
+  return nodeId => 'proxy' in resolve(nodeId)
+}
+
+/** Reuse for all node diagnostics against the same draft snapshot. */
+export function createNodeIssue(state: AppState): (nodeId: string) => MaterializationIssue | undefined {
+  const resolve = createFixedChainResolver(state)
+  return nodeId => {
+    const fixed = resolve(nodeId)
+    return 'issue' in fixed ? { ...fixed.issue } : undefined
+  }
 }
 
 export function compileStandalone(state: AppState): Result {
@@ -20,20 +30,20 @@ export function compileStandalone(state: AppState): Result {
   if (bindings.length > 512 || !ports.every(portNumber) || new Set(ports).size !== bindings.length ||
     new Set(bindings.map(binding => binding.id)).size !== bindings.length) return { ok: false, issue: 'invalid' }
 
-  const resolve = createFixedChains(state)
+  const resolve = createFixedChainResolver(state)
   const proxies = new Map<string, Record<string, unknown>>()
   function emit(fixed: FixedProxy): string {
     const name = `am_node_${fixed.node.id}`
     if (proxies.has(name)) return name
-    const outbound = { ...fixed.node.rawMapping, name } as Record<string, unknown>
-    if (fixed.dialer) outbound['dialer-proxy'] = emit(fixed.dialer)
-    proxies.set(name, outbound)
+    const proxy: Record<string, unknown> = { ...(fixed.projected ?? fixed.node.rawMapping), name }
+    if (fixed.dialer) proxy['dialer-proxy'] = emit(fixed.dialer)
+    proxies.set(name, proxy)
     return name
   }
   const listeners = []
   for (const binding of bindings) {
     const fixed = resolve(binding.nodeId)
-    if (typeof fixed === 'string') return { ok: false, issue: fixed }
+    if ('status' in fixed) return { ok: false, issue: fixed.status }
     listeners.push({ name: `am_port_${binding.id}`, type: 'mixed', listen: '127.0.0.1', port: binding.port, proxy: emit(fixed.proxy), udp: false })
   }
 

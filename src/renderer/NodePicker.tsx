@@ -3,7 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Check, ChevronRight, Search, X } from 'lucide-react'
 import type { BindingDto, NodeDto, SourceDto } from '../shared/contracts'
-import { useNodeSearch } from './model'
+import { nodeIssueText, useNodeSearch } from './model'
 import { NodeCondition, NodeIdentity, SourceFilters } from './Nodes'
 import { BatchPing, PingControl, PingValue } from './NodePing'
 import { NodeSortHeader } from './NodeSortHeader'
@@ -45,6 +45,7 @@ function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, appl
   const selected = useMemo(() => all.find(node => node.id === selectedId), [all, selectedId])
   const activeIndex = useMemo(() => activeId === null ? -1 : rows.findIndex(node => node.id === activeId), [rows, activeId])
   const activeRendered = items.some(item => item.index === activeIndex)
+  const selectedReason = selected && (nodeIssueText(selected)?.title ?? selected.disabledReason)
   const isVisible = useMemo(() => filtered.some(node => node.id === selectedId), [filtered, selectedId])
   const canSelect = !busy && !blocked && !searching && isVisible && !selected?.disabledReason
   const pingIds = useMemo(() => filtered.filter(node => ping.eligible.has(node.id)).map(node => node.id), [filtered, ping.eligible])
@@ -106,8 +107,9 @@ function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, appl
                 const node = rows[item.index]
                 const result = ping.rows.get(node.id)
                 const resultId = result ? `${listId}-ping-${node.id}` : undefined
+                const reason = nodeIssueText(node)?.title ?? node.disabledReason
                 return <div key={node.id} id={`${listId}-${node.id}`} role="option" aria-selected={selectedId === node.id}
-                  aria-disabled={!!node.disabledReason} aria-label={`${node.name}，${node.subscription}，${node.disabledReason ?? '可分配'}，${node.boundPortCount} 个端口`}
+                  aria-disabled={!!node.disabledReason} aria-label={`${node.name}，${node.subscription}，${reason ?? '可分配'}，${node.boundPortCount} 个端口`}
                   aria-describedby={resultId} aria-posinset={item.index + 1} aria-setsize={rows.length}
                   className={`node-row picker-columns ${selectedId === node.id ? 'is-selected' : ''} ${activeId === node.id ? 'is-active' : ''} ${node.disabledReason ? 'is-disabled' : ''}`}
                   style={{ height: item.size, transform: `translateY(${item.start}px)` }} onClick={() => { if (!node.disabledReason && !busy && !searching) { setSelectedId(node.id); setActiveId(node.id); searchRef.current?.focus() } }}>
@@ -125,7 +127,7 @@ function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, appl
       </div>
       {applyReason && <div role="status" className="context-note">{applyReason}</div>}
       {error && <div role="alert" className="inline-error">{error}</div>}
-      <footer className="dialog-footer"><div className="selection-summary"><span className="section-label">当前选择</span><strong>{selected?.name ?? '尚未选择节点'}</strong>{selected?.disabledReason && <small className="warning-text">{selected.disabledReason}</small>}</div>
+      <footer className="dialog-footer"><div className="selection-summary"><span className="section-label">当前选择</span><strong>{selected?.name ?? '尚未选择节点'}</strong>{selectedReason && <small className="warning-text">{selectedReason}</small>}</div>
         <button className="button subtle" onClick={onClose} disabled={busy}>取消</button><button className="button primary" disabled={!canSelect} onClick={() => { if (selected && canSelect) onSelect(selected.id) }}>{busy ? '保存草稿…' : '确认分配'}<ChevronRight size={16} /></button></footer>
     </Dialog.Content>
   </Dialog.Portal>

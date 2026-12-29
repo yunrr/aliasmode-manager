@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { safeError, type BindingDto, type ManagerStateDto, type NodeDto, type SafeError, type SourceDto, type SubscriptionRoute } from '../shared/contracts'
+import { safeError, type BindingDto, type ManagerStateDto, type MaterializationIssue, type NodeDto, type SafeError, type SourceDto, type SubscriptionRoute } from '../shared/contracts'
 
 export type Theme = 'system' | 'light' | 'dark'
 export type PickerNode = NodeDto & { subscription: string; disabledReason: string | null; searchText?: string }
@@ -30,6 +30,37 @@ export function subscriptionRouteTarget(state: Pick<ManagerStateDto, 'nodes' | '
 
 export const sourceStatus = { present: '来源正常', missing: '节点缺失', ambiguous: '同源重名' }
 export const materializationStatus = { supported: '可生成', unsupported: '配置不支持' }
+
+const issueCopy = {
+  unsupportedField: ['字段不支持', '该配置字段无法用于固定链路。请更新订阅或改选节点。'],
+  invalidField: ['字段无效', '该配置字段的值或格式无效。请检查订阅配置或改选节点。'],
+  unsupportedProtocol: ['协议不支持', '固定链路不支持此节点协议。请改选其他节点。'],
+  invalidEndpoint: ['端点无效', '节点地址或端口无效。请检查订阅配置或改选节点。'],
+  dependency: ['依赖不可用', '节点依赖的代理无法用于固定链路。请检查订阅中的代理引用或改选节点。'],
+  conflict: ['字段冲突', '节点配置中有互相冲突的字段。请检查订阅配置或改选节点。'],
+} satisfies Record<MaterializationIssue['code'], readonly [string, string]>
+
+const compactIssueFields: Partial<Record<NonNullable<MaterializationIssue['field']>, string>> = {
+  'authenticated-length': '长度认证',
+  'ws-opts.max-early-data': 'WS 早期数据上限',
+  'ws-opts.early-data-header-name': 'WS 早期数据头',
+  'ws-opts.v2ray-http-upgrade': 'WS HTTP 升级',
+  'ws-opts.v2ray-http-upgrade-fast-open': 'WS 升级快开',
+}
+
+export function nodeIssueText(node: NodeDto) {
+  const issue = node.materializationIssue
+  if (node.sourceStatus !== 'present' || node.materializationStatus !== 'unsupported' || !issue) return null
+  const field = issue.field
+  const [label, hint] = issue.code === 'conflict' && field === 'name'
+    ? ['名称冲突', '节点名称是保留名称，或与同一订阅中的节点或代理组重名。请检查订阅配置或改选节点。']
+    : issueCopy[issue.code]
+  return {
+    label,
+    field: field && (compactIssueFields[field] ?? field.replace(/^grpc-opts\./, '')),
+    title: field ? `${label}（${field}）。${hint}` : `${label}。${hint}`,
+  }
+}
 
 const searchable = (node: PickerNode) => `${node.name}\n${node.subscription}`.toLocaleLowerCase()
 export function pickerNodes(nodes: NodeDto[], sources: SourceDto[]): PickerNode[] {
