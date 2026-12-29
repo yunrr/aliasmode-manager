@@ -1,23 +1,5 @@
-@echo off
-setlocal DisableDelayedExpansion
-set "ERRORLEVEL="
-set "ALIASMODE_SCRIPT=%~f0"
-set "ALIASMODE_PWSH=%ProgramFiles%\PowerShell\7\pwsh.exe"
-if not exist "%ALIASMODE_PWSH%" for %%P in (pwsh.exe) do set "ALIASMODE_PWSH=%%~$PATH:P"
-if not defined ALIASMODE_PWSH (
-    >&2 echo PowerShell 7 or later is required. Install it or add pwsh.exe to PATH.
-    pause
-    exit /b 1
-)
-"%ALIASMODE_PWSH%" -NoLogo -NoProfile -STA -Command "if ($PSVersionTable.PSVersion.Major -lt 7) { [Console]::Error.WriteLine('PowerShell 7 or later is required.'); exit 1 }; try { $parts = [IO.File]::ReadAllText($env:ALIASMODE_SCRIPT, [Text.Encoding]::UTF8) -split '(?m)^# PowerShell payload\r?$', 2; if ($parts.Count -ne 2) { throw 'Missing payload' }; & ([scriptblock]::Create($parts[1])); Start-Sleep -Seconds 3; exit 0 } catch { [Console]::Error.WriteLine('Unable to run the AliasMode launcher.'); exit 1 }"
-set "ALIASMODE_EXIT=%ERRORLEVEL%"
-if "%ALIASMODE_EXIT%"=="0" exit /b 0
-pause
-exit /b %ALIASMODE_EXIT%
-
-# PowerShell payload
+#Requires -Version 7.0
 $ErrorActionPreference = 'Stop'
-$sessionId = (Get-Process -Id $PID).SessionId
 
 function Initialize-TrayAutomation {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
@@ -310,23 +292,39 @@ function Close-App($name, $quitLabel, $quitSeconds) {
 }
 
 $stage = 'AliasMode'
+$stopped = $false
 try {
-    if (@(Get-AppProcesses 'AliasMode').Count -eq 0 -and
-        @(Get-AppProcesses 'AliasMode Manager').Count -eq 0) { return }
-
-    Initialize-TrayAutomation
-    # AliasMode's sidecar cleanup can take up to eight minutes.
-    if (Close-App 'AliasMode' 'Quit' 500) {
-        $stage = 'AliasMode Manager'
-        if (Close-App 'AliasMode Manager' '退出' 60) { return }
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $stopped = @(Get-AppProcesses 'AliasMode').Count -eq 0 -and
+        @(Get-AppProcesses 'AliasMode Manager').Count -eq 0
+    if (-not $stopped) {
+        Initialize-TrayAutomation
+        # AliasMode's sidecar cleanup can take up to eight minutes.
+        if (Close-App 'AliasMode' 'Quit' 500) {
+            $stage = 'AliasMode Manager'
+            $stopped = Close-App 'AliasMode Manager' '退出' 60
+        }
     }
 } catch {
     # Native and accessibility errors can contain machine-specific information.
 }
 
-if ($stage -eq 'AliasMode') {
-    [Console]::Error.WriteLine('未确认 AliasMode 已退出。请在 AliasMode 托盘菜单中选择 Quit 或处理应用提示，然后重试。')
-} else {
-    [Console]::Error.WriteLine('未确认 AliasMode Manager 已退出。请在 Manager 托盘菜单中选择“退出”或处理应用提示，然后重试。')
+if (-not $stopped) {
+    if ($stage -eq 'AliasMode') {
+        [Console]::Error.WriteLine('未确认 AliasMode 已退出。请在 AliasMode 托盘菜单中选择 Quit 或处理应用提示，然后重试。')
+    } else {
+        [Console]::Error.WriteLine('未确认 AliasMode Manager 已退出。请在 Manager 托盘菜单中选择“退出”或处理应用提示，然后重试。')
+    }
+    try {
+        if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and
+            -not [Console]::IsOutputRedirected -and -not [Console]::IsErrorRedirected) {
+            $null = Read-Host -Prompt '按 Enter 键退出' -ErrorAction Stop
+        }
+    } catch {
+        # Some PowerShell hosts do not support interactive input.
+    }
+    exit 1
 }
-exit 1
+
+Start-Sleep -Seconds 3
+exit 0
