@@ -10,4 +10,4 @@ Element.prototype.scrollIntoView = vi.fn()
 // jsdom has no layout; preserve the real virtualizer and provide its viewport geometry.
 Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get() { return this.classList.contains('catalog-scroll') ? 420 : this.classList.contains('node-scroll') ? 350 : 0 } })
 Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get() { return this.classList.contains('catalog-scroll') ? 820 : this.classList.contains('node-scroll') ? 700 : 0 } })
-afterEach(() => { cleanup(); vi.clearAllMocks() })
+afterEach(() => { cleanup(); window.localStorage.clear(); vi.clearAllMocks() })

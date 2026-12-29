@@ -3,6 +3,7 @@ import {
   DateTimeSchema, MAX_BINDINGS, MAX_NODES, MAX_NODES_PER_SOURCE, MAX_SOURCES, PortSchema,
   BindingDescriptionSchema, BindingGroupSchema, RevisionSchema, SourceStatusSchema, SubscriptionMetadataFields, SubscriptionNameSchema, SubscriptionRouteSchema, SubscriptionUrlSchema, UUIDSchema,
 } from './contracts.js'
+import { PingUrlSchema } from './ping-target.js'
 
 const MAX_VALUE_DEPTH = 64
 const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
@@ -75,6 +76,8 @@ const StateShape = z.strictObject({
   portBindings: z.array(PortBindingSchema).max(MAX_BINDINGS),
   // Absence means direct; a selected node ID may outlive its catalog entry.
   subscriptionRoute: SubscriptionRouteSchema.optional(),
+  pingUrl: PingUrlSchema.optional(),
+  pingTargetId: UUIDSchema.optional(),
 })
 
 function uniqueIds(entries: { id: string }[]): boolean {

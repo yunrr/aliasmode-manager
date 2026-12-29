@@ -34,6 +34,9 @@ const managerApi: ManagerApi = {
   saveBinding: (request) => ipcRenderer.invoke(IPC_CHANNELS.saveBinding, request),
   selectNode: (request) => ipcRenderer.invoke(IPC_CHANNELS.selectNode, request),
   deleteBinding: (request) => ipcRenderer.invoke(IPC_CHANNELS.deleteBinding, request),
+  waitBindingApply: (request) => ipcRenderer.invoke(IPC_CHANNELS.waitBindingApply, request),
+  renameBindingGroup: (request) => ipcRenderer.invoke(IPC_CHANNELS.renameBindingGroup, request),
+  setPingUrl: (request) => ipcRenderer.invoke(IPC_CHANNELS.setPingUrl, request),
   moveBinding: (request) => ipcRenderer.invoke(IPC_CHANNELS.moveBinding, request),
   pingNodes: (request, onResult) => typeof onResult === 'function'
     ? pingWithProgress(request, onResult) : ipcRenderer.invoke(IPC_CHANNELS.pingNodes, request),

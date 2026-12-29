@@ -5,13 +5,23 @@ import type { CoreHost, OwnedCore, PingHost } from '../../../src/main/standalone
 import { ManagerApiSchemas, type NodePingResultDto, type PingNodesRequest } from '../../../src/shared/contracts.js'
 import { createInitialAppState, type AppState } from '../../../src/shared/state.js'
 
-const probe = vi.hoisted(() => vi.fn<PingProbe>())
+const { probe, resolveAddresses } = vi.hoisted(() => ({
+  probe: vi.fn<PingProbe>(),
+  resolveAddresses: vi.fn<typeof import('../../../src/main/subscriptions/public-target.js').resolveAddresses>(),
+}))
+vi.mock('../../../src/main/subscriptions/public-target.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../../../src/main/subscriptions/public-target.js')>(),
+  resolveAddresses,
+}))
 vi.mock('../../../src/main/standalone/ping-probe.js', () => ({ probeProxyDelay: probe }))
 vi.mock('node:crypto', async importOriginal => ({ ...await importOriginal<typeof import('node:crypto')>(), randomInt: () => 55_500 }))
 
 const ACTIVE_PORT = 55_500
+const CUSTOM_HOST = 'latency.synthetic.net'
+const CUSTOM_TARGET = `https://${CUSTOM_HOST}/ready`
+const PUBLIC_ADDRESS = { address: '8.8.8.8', family: 4 }
 const core = { path: 'C:\\synthetic\\mihomo.exe', sha256: 'a'.repeat(64) }
-const ok = { status: 'ok', delayMs: 12 } as const
+const ok = { status: 'ok', delayMs: 12, totalMs: 48 } as const
 const stop = { action: 'stop' } as const
 const uuid = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`
 
@@ -36,6 +46,7 @@ function owner() {
 
 function fixture(count = 1, { running = false, configured = true, configCheck = false } = {}) {
   probe.mockReset().mockResolvedValue(ok)
+  resolveAddresses.mockReset().mockRejectedValue(new Error('Unexpected DNS query'))
   const state = createInitialAppState()
   const sourceId = uuid(1)
   state.sources.push({ id: sourceId, subscriptionName: 'Synthetic', url: 'https://fixture.invalid/sub', lastReadAt: '2026-01-01T00:00:00.000Z', groups: [] })
@@ -138,25 +149,25 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     f.host.launch.mockResolvedValueOnce(first.handle)
     f.checkPingConfig.mockImplementation(async (_trusted, plan) =>
       plan.config.includes(`am_node_${rejected.id}`) ? 'rejected' : 'valid')
-    probe.mockResolvedValueOnce({ status: 'ok', delayMs: 8 }).mockResolvedValueOnce({ status: 'timeout', delayMs: null })
+    probe.mockResolvedValueOnce({ status: 'ok', delayMs: 8, totalMs: 16 }).mockResolvedValueOnce({ status: 'timeout', delayMs: null })
 
     const onResult = vi.fn<(result: NodePingResultDto) => void>()
     const pending = f.controller.pingNodes(f.req(firstGood.id, rejected.id, bound.id, lastGood.id), onResult)
     try {
       expect(await untilNextTurn(stopping.promise)).toBeUndefined()
-      expect(onResult).toHaveBeenCalledExactlyOnceWith({ nodeId: firstGood.id, status: 'ok', delayMs: 8 })
+      expect(onResult).toHaveBeenCalledExactlyOnceWith({ nodeId: firstGood.id, status: 'ok', delayMs: 8, totalMs: 16 })
       expect(f.checkPingConfig.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([4, 2, 1])
       expect(f.host.launch).toHaveBeenCalledTimes(2) // normal + first valid child
       expect(await untilNextTurn(pending)).toBe('still pending')
     } finally { finish.resolve() }
     expect(await pending).toEqual({ ok: true, value: { results: [
-      { nodeId: firstGood.id, status: 'ok', delayMs: 8 },
+      { nodeId: firstGood.id, status: 'ok', delayMs: 8, totalMs: 16 },
       { nodeId: rejected.id, status: 'failed', delayMs: null },
       { nodeId: bound.id, status: 'timeout', delayMs: null },
       { nodeId: lastGood.id, ...ok },
     ] } })
     expect(onResult.mock.calls.flat()).toEqual([
-      { nodeId: firstGood.id, status: 'ok', delayMs: 8 },
+      { nodeId: firstGood.id, status: 'ok', delayMs: 8, totalMs: 16 },
       { nodeId: rejected.id, status: 'failed', delayMs: null },
       { nodeId: bound.id, status: 'timeout', delayMs: null },
       { nodeId: lastGood.id, ...ok },
@@ -287,8 +298,10 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     expect(probe).not.toHaveBeenCalled()
   })
 
-  it('blocks overlapping commands, runs at most eight probes, and proves stop before starting the next block', async () => {
+  it('reuses one pinned destination across blocks, caps concurrency at eight, and waits for cleanup', async () => {
     const f = fixture(65)
+    f.state.pingUrl = CUSTOM_TARGET
+    resolveAddresses.mockResolvedValueOnce([PUBLIC_ADDRESS])
     await f.controller.boot()
     const first = owner()
     const entered = deferred<void>(), releaseProbe = deferred<void>()
@@ -323,8 +336,64 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
     expect(onResult).toHaveBeenLastCalledWith({ nodeId: f.req().nodeIds[64], ...ok })
     expect(f.host.launch.mock.calls.map(([, plan]) => plan.ports.length)).toEqual([64, 1])
     expect(peak).toBe(8)
+    expect(resolveAddresses).toHaveBeenCalledExactlyOnceWith(CUSTOM_HOST, expect.any(AbortSignal))
+    expect(probe).toHaveBeenCalledTimes(65)
+    const destinations = probe.mock.calls.map(([, , target]) => target)
+    expect(new Set(destinations).size).toBe(1)
+    expect(destinations[0]).toEqual({
+      authority: '8.8.8.8:443', host: CUSTOM_HOST, hostname: CUSTOM_HOST,
+      servername: CUSTOM_HOST, pathname: '/ready', preset: false,
+    })
     expect(first.handle.alive()).toBe(false)
     expect(f.temporaries[0].handle.stop).toHaveBeenCalledOnce()
+  })
+
+  it('rejects mixed public and private DNS answers before launch and resolves again on retry', async () => {
+    const f = fixture(2, { configCheck: true })
+    f.state.pingUrl = CUSTOM_TARGET
+    resolveAddresses.mockResolvedValueOnce([PUBLIC_ADDRESS, { address: '127.0.0.1', family: 4 }])
+      .mockResolvedValueOnce([PUBLIC_ADDRESS])
+    await f.controller.boot()
+
+    const stream = vi.fn()
+    const refusal = await f.controller.pingNodes(f.req(), stream)
+    expect(refusal).toMatchObject({ ok: false, error: { code: 'PING_FAILED' } })
+    expect(JSON.stringify(refusal)).not.toContain(CUSTOM_HOST)
+    expect(f.checkPingConfig).not.toHaveBeenCalled()
+    expect(f.host.launch).not.toHaveBeenCalled()
+    expect(probe).not.toHaveBeenCalled()
+    expect(stream).not.toHaveBeenCalled()
+
+    expect(await f.controller.pingNodes(f.req(), stream)).toEqual({
+      ok: true, value: { results: f.req().nodeIds.map(nodeId => ({ nodeId, ...ok })) },
+    })
+    expect(resolveAddresses).toHaveBeenCalledTimes(2)
+    expect(f.checkPingConfig).toHaveBeenCalledOnce()
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(stream).toHaveBeenCalledTimes(2)
+  })
+
+  it('cancels a pending lookup before opening the isolated core', async () => {
+    const f = fixture(2, { configCheck: true })
+    f.state.pingUrl = CUSTOM_TARGET
+    const entered = deferred<AbortSignal>()
+    resolveAddresses.mockImplementationOnce((_hostname, signal) => new Promise((_resolve, reject) => {
+      entered.resolve(signal)
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    }))
+    await f.controller.boot()
+
+    const stream = vi.fn()
+    const measuring = f.controller.pingNodes(f.req(), stream)
+    const dnsSignal = await untilNextTurn(entered.promise)
+    expect(dnsSignal).toBeInstanceOf(AbortSignal)
+    f.lifetime.abort()
+    expect(dnsSignal).toMatchObject({ aborted: true })
+    expect(await measuring).toMatchObject({ ok: false, error: { code: 'CANCELLED' } })
+    expect(f.checkPingConfig).not.toHaveBeenCalled()
+    expect(f.host.launch).not.toHaveBeenCalled()
+    expect(probe).not.toHaveBeenCalled()
+    expect(stream).not.toHaveBeenCalled()
   })
 
   it.each([false, true])('only retries explicit occupancy with different ports (exhausted: %s)', async exhausted => {
@@ -389,7 +458,7 @@ describe('independent Ping through the controller and fixed-chain compiler (inje
       temporary.lose()
       expect(signal).toHaveProperty('aborted', true)
       expect(await untilNextTurn(measuring)).toMatchObject({ ok: false, error: { code: 'PING_FAILED' } })
-    } finally { late.resolve({ status: 'ok', delayMs: 123 }) }
+    } finally { late.resolve({ status: 'ok', delayMs: 123, totalMs: 234 }) }
     expect(temporary.handle.stop).toHaveBeenCalledOnce()
     expect(f.normal.handle.stop).not.toHaveBeenCalled()
     expect(await f.controller.pingNodes(f.req(f.state.nodes[1].id))).toMatchObject({ ok: true, value: { results: [{ ...ok }] } })

@@ -1,8 +1,10 @@
 import type { NodePingBatchDto, NodePingResultDto } from '../../shared/contracts.js'
+import { DEFAULT_PING_URL } from '../../shared/ping-target.js'
 import type { AppState } from '../../shared/state.js'
 import { createNodeSupport } from './compiler.js'
 import { createCoreBudget, type IsolatedCore } from './isolated-core.js'
 import { probeProxyDelay, type ProbeReply } from './ping-probe.js'
+import { resolvePingTarget, type ResolvedPingTarget } from './ping-target.js'
 import type { TrustedCore } from './windows.js'
 
 const CHUNK_SIZE = 64
@@ -38,7 +40,7 @@ async function readCurrent(options: PingOptions, targets: Target[], budget: Batc
 }
 
 async function probePorts(
-  ports: number[], signal: AbortSignal, checkBudget: () => void,
+  ports: number[], signal: AbortSignal, destination: ResolvedPingTarget, checkBudget: () => void,
   onReply?: (index: number, reply: ProbeReply) => void,
 ): Promise<ProbeReply[]> {
   let cursor = 0
@@ -47,7 +49,7 @@ async function probePorts(
     while (!signal.aborted && cursor < ports.length) {
       checkBudget()
       const index = cursor++
-      const reply = await probeProxyDelay(ports[index], signal)
+      const reply = await probeProxyDelay(ports[index], signal, destination)
         .catch((): ProbeReply => ({ status: 'failed', delayMs: null }))
       if (signal.aborted) return
       replies[index] = reply
@@ -65,12 +67,13 @@ async function probePorts(
 /** Called under the controller's exclusive operation, with its shared quit barrier. */
 export function createStandalonePing(isolated: IsolatedCore) {
   async function measure(
-    chunk: Target[], options: PingOptions, budget: BatchBudget, publish?: PingOptions['onResult'],
+    chunk: Target[], options: PingOptions, budget: BatchBudget, destination: ResolvedPingTarget,
+    publish?: PingOptions['onResult'],
   ): Promise<ProbeReply[]> {
     const result = await isolated.run({
       core: options.core, nodeIds: chunk.map(({ nodeId }) => nodeId), activePorts: options.activePorts,
       checkConfig: true, readCurrent: signal => readCurrent(options, chunk, budget, signal),
-    }, budget, (ports, signal) => probePorts(ports, signal, budget.check, publish && ((index, reply) => {
+    }, budget, (ports, signal) => probePorts(ports, signal, destination, budget.check, publish && ((index, reply) => {
       publish({ nodeId: chunk[index].nodeId, ...reply })
     })))
     if (result.started) return result.value
@@ -83,8 +86,8 @@ export function createStandalonePing(isolated: IsolatedCore) {
     // Each child is strictly smaller (initially at most CHUNK_SIZE). Finish
     // the left child and its cleanup before checking or running the right.
     const middle = Math.floor(chunk.length / 2)
-    const left = await measure(chunk.slice(0, middle), options, budget, publish)
-    const right = await measure(chunk.slice(middle), options, budget, publish)
+    const left = await measure(chunk.slice(0, middle), options, budget, destination, publish)
+    const right = await measure(chunk.slice(middle), options, budget, destination, publish)
     return [...left, ...right]
   }
 
@@ -122,9 +125,12 @@ export function createStandalonePing(isolated: IsolatedCore) {
     // Expiry still cannot grant permission to forget a temporary owner.
     const budget = createCoreBudget(signal, TOTAL_MS)
     try {
+      // Resolve and pin once for the entire batch, including configuration splits.
+      const destination = await resolvePingTarget(initial.pingUrl ?? DEFAULT_PING_URL, budget.signal)
+      budget.check()
       for (let offset = 0; offset < targets.length; offset += CHUNK_SIZE) {
         const chunk = targets.slice(offset, offset + CHUNK_SIZE)
-        const replies = await measure(chunk, options, budget, publish)
+        const replies = await measure(chunk, options, budget, destination, publish)
         budget.check()
         for (const [i, { index, nodeId }] of chunk.entries()) results[index] = { nodeId, ...replies[i] }
       }

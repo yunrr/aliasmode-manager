@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto'
 import type { z } from 'zod'
-import { BindingApplyDtoSchema, ManagerApiSchemas, safeError, type ApiResult, type BindingMutationDto, type ManagerApi, type SafeError, type SubscriptionUpdateDto } from '../../shared/contracts.js'
+import { BindingApplyDtoSchema, ManagerApiSchemas, safeError, type ApiResult, type BindingApplyDto, type BindingMutationDto, type ManagerApi, type SafeError, type SubscriptionUpdateDto } from '../../shared/contracts.js'
+import { DEFAULT_PING_URL, PING_PRESETS } from '../../shared/ping-target.js'
 import type { AppState, SourceRecord } from '../../shared/state.js'
 import { CatalogService } from '../catalog/catalog-service.js'
 import type { ApplyBindingChanges, WithSubscriptionNode } from '../standalone/controller.js'
+import { validatePingTarget } from '../standalone/ping-target.js'
 import type { StateRepository } from '../storage/state-repository.js'
 import type { SubscriptionLoader, SubscriptionPayload } from '../subscriptions/import.js'
 import { BindingService } from './binding-service.js'
@@ -11,6 +14,8 @@ import { createSubscriptionScheduler } from './subscription-scheduler.js'
 
 type Repository = Pick<StateRepository, 'read' | 'mutate'>
 type Lifecycle = { boot(): Promise<void>; shutdown(): Promise<void> }
+type FinalBindingApply = Exclude<BindingApplyDto, { outcome: 'pending' }>
+type BindingApplyJob = { revision: number; settled: Promise<FinalBindingApply>; pending: boolean }
 type Standalone = Pick<ManagerApi, 'getStandalone' | 'manageStandalone' | 'pingNodes'> & Lifecycle & {
   withSubscriptionNode?: WithSubscriptionNode
   applyBindingChanges?: ApplyBindingChanges
@@ -28,6 +33,17 @@ const failure = (code: SafeError['code'], stage: SafeError['stage'], retryable =
 const notReady = () => failure('NOT_READY', 'standalone', true)
 const cancelled = () => failure('CANCELLED', 'subscription')
 const internal = () => failure('INTERNAL_ERROR', 'ipc')
+const revisionConflict = () => failure('REVISION_CONFLICT', 'validation', true)
+
+async function applySavedBinding(apply: ApplyBindingChanges, revision: number, signal: AbortSignal): Promise<FinalBindingApply> {
+  if (!signal.aborted) {
+    try {
+      const receipt = BindingApplyDtoSchema.safeParse(await apply(revision, signal))
+      if (receipt.success && receipt.data.outcome !== 'pending') return receipt.data
+    } catch { /* Report apply failures without leaking native diagnostics or misreporting the committed write. */ }
+  }
+  return { outcome: 'failed', issue: signal.aborted ? 'cancelled' : 'launchFailed' }
+}
 
 // The assembly is the only writer. Keep reads (including live core status) on the
 // last committed snapshot while the underlying repository serializes durable writes.
@@ -102,17 +118,19 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
   let phase: 'booting' | 'open' | 'stopping' = 'booting'
   let bootWork: Promise<void> | undefined
   let active: Promise<unknown> | undefined
+  let bindingApply: BindingApplyJob | undefined
 
   function exclusive<I, O>(
     work: (request: I, signal: AbortSignal) => Promise<ApiResult<O>>, origin: 'window' | 'lifetime' = 'window',
   ) {
     return async (request: I): Promise<ApiResult<O>> => {
       if (phase !== 'open') return notReady()
-      if (active) return failure('BUSY', 'standalone', true)
+      // Native authorization rechecks the exact saved revision through launch.
+      if (active || bindingApply?.pending) return failure('BUSY', 'standalone', true)
       const window = origin === 'window' ? getWindowSignal?.() : undefined
       const signal = window ? AbortSignal.any([window, lifetime.signal]) : lifetime.signal
-      // Publish the slot before entering any consumer. All changes and native
-      // commands hold it through the real completion, not just the caller reply.
+      // Publish the slot before entering any consumer. A deferred apply takes
+      // over the gate before the save releases this slot.
       const pending = Promise.resolve().then(() => {
         if (phase !== 'open') return notReady()
         if (signal.aborted) return failure('CANCELLED', 'ipc')
@@ -146,7 +164,7 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
     }
   }, 'lifetime')
 
-  function mutateBinding<I>(mutate: (request: I) => Promise<ApiResult<AppState>>) {
+  function mutateBinding<I extends { deferApply?: true }>(mutate: (request: I) => Promise<ApiResult<AppState>>) {
     return exclusive(async (request: I, signal): Promise<ApiResult<BindingMutationDto>> => {
       const before = applyBindingChanges ? await repository.read() : undefined
       if (signal.aborted) return failure('CANCELLED', 'ipc')
@@ -156,15 +174,45 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
       if (!applyBindingChanges || !before || saved.value.revision === before.revision || !listenerBindingsChanged(before, saved.value)) {
         return { ok: true, value: state }
       }
-      // The write is durable. Keep the shared slot until the apply settles, and
-      // only let application shutdown (not renderer close) cancel native work.
-      try {
-        const receipt = BindingApplyDtoSchema.safeParse(await applyBindingChanges(saved.value.revision, lifetime.signal))
-        if (receipt.success) return { ok: true, value: { ...state, bindingApply: receipt.data } }
-      } catch { /* do not misreport the committed write or expose native diagnostics */ }
-      return { ok: true, value: { ...state, bindingApply: { outcome: 'failed', issue: 'launchFailed' } } }
+      // The write has committed. The app lifetime owns native work from here.
+      const settled = applySavedBinding(applyBindingChanges, saved.value.revision, lifetime.signal)
+      if (!request.deferApply) return { ok: true, value: { ...state, bindingApply: await settled } }
+
+      const job: BindingApplyJob = {
+        revision: saved.value.revision,
+        pending: true,
+        settled: settled.finally(() => { job.pending = false }),
+      }
+      bindingApply = job
+      return { ok: true, value: { ...state, bindingApply: { outcome: 'pending', issue: null } } }
     })
   }
+
+  const waitBindingApply = validated(ManagerApiSchemas.waitBindingApply, async ({ expectedRevision }): Promise<ApiResult<FinalBindingApply>> => {
+    if (phase !== 'open') return notReady()
+    if ((await repository.read()).revision !== expectedRevision) return revisionConflict()
+    const job = bindingApply
+    if (job?.revision !== expectedRevision) return failure('NOT_FOUND', 'standalone')
+    const receipt = await job.settled
+    if ((await repository.read()).revision !== expectedRevision) return revisionConflict()
+    return { ok: true, value: receipt }
+  })
+
+  const setPingUrl = validated(ManagerApiSchemas.setPingUrl, exclusive(async ({ expectedRevision, url }, signal) => {
+    const current = await repository.read()
+    if (signal.aborted) return failure('CANCELLED', 'ipc')
+    if (current.revision !== expectedRevision) return revisionConflict()
+    if (!PING_PRESETS.some(preset => preset.url === url)) {
+      try { await validatePingTarget(url, signal) }
+      catch {
+        return signal.aborted ? failure('CANCELLED', 'ipc') : failure('VALIDATION_FAILED', 'validation')
+      }
+    }
+    if (signal.aborted) return failure('CANCELLED', 'ipc')
+    if ((current.pingUrl ?? DEFAULT_PING_URL) === url) return { ok: true, value: toManagerStateDto(current) }
+    const saved = await repository.mutate(expectedRevision, state => ({ ...state, pingUrl: url, pingTargetId: randomUUID() }))
+    return saved.ok ? { ok: true, value: toManagerStateDto(saved.value) } : saved
+  }))
 
   const runPing = exclusive(async ([request, onResult]: Parameters<ManagerApi['pingNodes']>) => {
     const result = onResult === undefined ? await standalone.pingNodes(request) : await standalone.pingNodes(request, onResult)
@@ -182,6 +230,12 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
     saveBinding: validated(ManagerApiSchemas.saveBinding, mutateBinding(bindings.saveBinding.bind(bindings))),
     selectNode: validated(ManagerApiSchemas.selectNode, mutateBinding(bindings.selectNode.bind(bindings))),
     deleteBinding: validated(ManagerApiSchemas.deleteBinding, mutateBinding(bindings.deleteBinding.bind(bindings))),
+    waitBindingApply,
+    renameBindingGroup: validated(ManagerApiSchemas.renameBindingGroup, exclusive(async request => {
+      const result = await bindings.renameBindingGroup(request)
+      return result.ok ? { ok: true, value: toManagerStateDto(result.value) } : result
+    })),
+    setPingUrl,
     moveBinding: validated(ManagerApiSchemas.moveBinding, exclusive(async request => {
       const result = await bindings.moveBinding(request)
       return result.ok ? { ok: true, value: toManagerStateDto(result.value) } : result
@@ -207,11 +261,14 @@ export function createManagerApi({ repository, loadSubscription, standalone, get
       phase = 'stopping'
       scheduler.stop()
       lifetime.abort()
-      // Signal the core immediately: its shutdown cancels in-flight native work
-      // and verifies ownership release. Also drain any admitted persistence.
+      // Signal the core immediately so shutdown can verify ownership release.
+      // A save already admitted to the gate may still publish its apply receipt.
       const settled = active?.then(() => undefined, () => undefined)
       try { await standalone.shutdown() }
-      finally { await settled }
+      finally {
+        await settled
+        await bindingApply?.settled
+      }
     },
   }
 }

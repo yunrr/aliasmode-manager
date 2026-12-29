@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Check, CircleAlert, FlaskConical, Layers3, Loader2, Monitor, Moon, Network, Rss, Settings2, ShieldCheck, Sun } from 'lucide-react'
-import { BindingGroupSchema, type ApiResult, type BindingDto, type BindingMutationDto, type ManagerStateDto, type SaveSubscriptionRequest, type SourceDto, type StandaloneCommand } from '../shared/contracts'
+import { BindingGroupSchema, type ApiResult, type BindingDto, type BindingApplyDto, type BindingMutationDto, type ManagerStateDto, type SaveSubscriptionRequest, type SourceDto, type StandaloneCommand } from '../shared/contracts'
 import type { RendererAdapter, RunAction } from './adapter'
 import type { DemoScenario } from './demo'
 import aliasmodeIcon from './assets/aliasmode.svg'
@@ -14,6 +14,9 @@ import { mayInterrupt, standaloneConfirmation, standaloneError, standaloneIssues
 import { QuickSubscriptionForm, SubscriptionForm, SubscriptionHeading, Subscriptions, type UpdateOutcome } from './Subscriptions'
 import { SubscriptionRouteForm, SubscriptionRouteSummary } from './SubscriptionRoute'
 import { useSubscriptionSync } from './subscription-sync'
+import { BindingGroupForm } from './BindingGroupForm'
+import { PingSettings } from './PingSettings'
+import type { PingStorage } from './ping-cache'
 
 const navigation = [
   { id: 'ports', title: '端口分配', icon: Network },
@@ -23,12 +26,14 @@ const navigation = [
 ] as const
 
 type ModalState = { kind: 'binding'; binding?: BindingDto } | { kind: 'delete' | 'picker'; binding: BindingDto }
+  | { kind: 'renameBindingGroup'; from: string }
   | { kind: 'subscription'; source?: SourceDto } | { kind: 'deleteSubscription'; source: SourceDto } | { kind: 'subscriptionRoute' }
   | { kind: 'standalone'; action: StandaloneConfirmation; expectedRevision?: number; interrupts: boolean; consumed?: boolean }
 
 interface ManagerViewProps {
   adapter: RendererAdapter
   mode: 'synthetic' | 'desktop'
+  pingStorage?: PingStorage
   scenario?: DemoScenario
   onScenarioChange?: (scenario: DemoScenario) => void
 }
@@ -39,8 +44,37 @@ export function ManagerView(props: ManagerViewProps) {
   return <Workspace key={owner.epoch} {...props} />
 }
 
-function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: ManagerViewProps) {
+const pendingBindingRevisionKey = 'aliasmode:binding-apply:v1'
+
+function restorePendingBinding(storage: PingStorage | undefined, revision: number) {
+  try {
+    const saved = storage?.getItem(pendingBindingRevisionKey)
+    if (saved === String(revision)) return true
+    if (saved != null) storage?.removeItem(pendingBindingRevisionKey)
+  } catch { /* Storage may be unavailable. */ }
+  return false
+}
+
+function trackPendingBinding(storage: PingStorage | undefined, revision: number, pending: boolean) {
+  try {
+    if (pending) storage?.setItem(pendingBindingRevisionKey, String(revision))
+    else if (storage?.getItem(pendingBindingRevisionKey) === String(revision)) storage.removeItem(pendingBindingRevisionKey)
+  } catch { /* The window can still track the apply operation in memory. */ }
+}
+
+function bindingApplyMessage(saved: string, receipt: BindingApplyDto) {
+  switch (receipt.outcome) {
+    case 'pending': return `${saved}；正在应用独立端口配置…`
+    case 'applied': return `${saved}；独立端口配置已应用。`
+    case 'unconfigured': return `${saved}；尚未配置可信内核，未应用到独立端口。`
+    case 'stopped': return `${saved}；独立端口本次已停止，未自动启动。`
+    case 'failed': return `${saved}；未能应用独立端口配置。${receipt.issue ? standaloneIssues[receipt.issue] : '请在设置中查看独立端口状态。'}`
+  }
+}
+
+function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenarioChange }: ManagerViewProps) {
   const synthetic = mode === 'synthetic'
+  const bindingStorage = synthetic ? undefined : pingStorage
   const [state, setState] = useState<ManagerStateDto | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -49,6 +83,9 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
   const [stale, setStale] = useState(false)
   const [theme, setTheme] = useState<Theme>('system')
   const [page, setPage] = useState<(typeof navigation)[number]['id']>('ports')
+  const [groupFilter, setGroupFilter] = useState<string | null>(null)
+  const selectedGroupButton = useRef<HTMLButtonElement>(null)
+  const focusRenamedGroup = useRef(false)
   const [modal, setModal] = useState<ModalState | null>(null)
   const [updates, setUpdates] = useState<ReadonlyMap<string, UpdateOutcome>>(new Map())
   const [retry, setRetry] = useState(0)
@@ -67,12 +104,16 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
     void initial.current.request.then(result => {
       if (!current) return
       if (result.ok) {
+        const { revision } = result.value
+        if (restorePendingBinding(bindingStorage, revision)) {
+          setBindingFeedback({ revision, saved: '端口配置已保存', receipt: { outcome: 'pending', issue: null } })
+        }
         setState({ ...result.value }); setLoadError(null); setStale(false); setUpdates(new Map())
       } else { setLoadError(errorLabel(result.error)); setStale(true) }
     }).catch(() => { if (current) { setLoadError('无法载入工作空间，请重试。'); setStale(true) } })
       .finally(() => { if (current && retry) { running.current = false; setOperation(null) } })
     return () => { current = false }
-  }, [adapter, retry])
+  }, [adapter, bindingStorage, retry])
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
@@ -85,12 +126,17 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
   const subscriptionRoute = state?.subscriptionRoute ?? directSubscriptionRoute
   const routeTarget = state && page === 'subscriptions' && subscriptionRoute.mode === 'node' ? subscriptionRouteTarget(state, subscriptionRoute.nodeId) : null
   const downloadBlocked = routeTarget?.eligible === false
+  const [bindingFeedback, setBindingFeedback] = useState<{ revision: number; saved: string; receipt: BindingApplyDto } | null>(null)
+  const currentBindingFeedback = !stale && bindingFeedback?.revision === state?.revision ? bindingFeedback : null
+  const applyPending = currentBindingFeedback?.receipt.outcome === 'pending'
+  const applyReason = applyPending ? '正在应用上一次保存的端口配置，完成后可提交。' : null
+  const writesBlocked = busy || applyPending
   const subscriptionsBusy = busy || !!modal
   const publish = useCallback((value: ManagerStateDto) => {
     setState(current => current && current.revision >= value.revision ? current : { ...value })
   }, [])
   const manualOnlyRoute = subscriptionRoute.mode === 'node'
-  const syncEnabled = !subscriptionsBusy && !manualOnlyRoute && (state?.sources.some(source => !!source.autoUpdateMinutes) ?? false)
+  const syncEnabled = !applyPending && !subscriptionsBusy && !manualOnlyRoute && (state?.sources.some(source => !!source.autoUpdateMinutes) ?? false)
   const invalidateSubscriptionSync = useSubscriptionSync(adapter, syncEnabled, running, publish)
   const directoryNodes = page === 'subscriptions' ? state?.nodes : undefined
   const unavailableBySource = useMemo(() => {
@@ -102,17 +148,50 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
   }, [directoryNodes])
   const busyReason = operation ? `正在${operation}，请稍候。` : stale ? '工作空间版本待更新，请重新载入。' : '工作空间尚未载入。'
   const currentPage = navigation.find(item => item.id === page)!
-  const standalone = useStandaloneStatus(adapter, page !== 'subscriptions', state, commandPending)
-  const unversionedBlock = operation ? busyReason : standalone.display.kind === 'pending' && !commandPending ? '正在确认独立端口状态。' : null
+  const standalone = useStandaloneStatus(adapter, page !== 'subscriptions' && !applyPending, state, commandPending)
+  const standaloneDisplay = applyPending ? { kind: 'pending' as const, status: undefined } : standalone.display
+  const refreshAfterBinding = standalone.afterBindingMutation
+  useLayoutEffect(() => {
+    if (!bindingFeedback || bindingFeedback.receipt.outcome !== 'pending') return
+    if (bindingFeedback !== currentBindingFeedback) {
+      if (!stale) trackPendingBinding(bindingStorage, bindingFeedback.revision, false)
+      setBindingFeedback(null)
+      refreshAfterBinding()
+      return
+    }
+    let active = true
+    void Promise.resolve().then(async () => {
+      if (!active) return
+      let receipt: BindingApplyDto | null = null
+      try {
+        const result = await adapter.waitBindingApply({ expectedRevision: bindingFeedback.revision })
+        if (!active) return
+        if (result.ok && result.value.outcome !== 'pending') receipt = result.value
+        else if (result.ok || (result.error.code !== 'REVISION_CONFLICT' && result.error.code !== 'NOT_FOUND')) {
+          throw new Error('Unavailable binding apply result')
+        }
+        trackPendingBinding(bindingStorage, bindingFeedback.revision, false)
+      } catch {
+        if (active) setActionError(`${bindingFeedback.saved}；未能确认独立端口配置是否已应用。请在设置中查看状态。`)
+      } finally {
+        if (active) {
+          setBindingFeedback(receipt ? { ...bindingFeedback, receipt } : null)
+          refreshAfterBinding()
+        }
+      }
+    })
+    return () => { active = false }
+  }, [adapter, bindingFeedback, bindingStorage, currentBindingFeedback, refreshAfterBinding, stale])
+  const unversionedBlock = operation ? busyReason : standaloneDisplay.kind === 'pending' && !commandPending ? '正在确认独立端口状态。' : null
   const standaloneBlock = busy ? busyReason : unversionedBlock
   const standaloneBlockFor = (action: StandaloneCommand['action']) => action === 'chooseCore' || action === 'restart' ? standaloneBlock : unversionedBlock
-  const pingBlock = busy ? busyReason : synthetic ? null : !standalone.display.status ? '独立内核状态尚不可用。' : !standalone.display.status.configured ? '请先在设置中确认可信 Mihomo 内核。' : null
+  const pingBlock = busy ? busyReason : applyReason ?? (synthetic ? null : !standalone.display.status ? '独立内核状态尚不可用。' : !standalone.display.status.configured ? '请先在设置中确认可信 Mihomo 内核。' : null)
 
   const run: RunAction = async (label, request, options = {}) => {
-    if (running.current) return null
+    if (running.current || applyPending) return null
     running.current = true
     invalidateSubscriptionSync()
-    setOperation(label); setActionError(null); setNotice('')
+    setOperation(label); setActionError(null); setNotice(''); setBindingFeedback(null)
     const current = () => live.current && options.isCurrent?.() !== false
     let value = null
     try {
@@ -142,7 +221,7 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
     }
   }
 
-  const ping = useNodePing(adapter, state, run, pingBlock, stale, synthetic)
+  const ping = useNodePing(adapter, state, run, pingBlock, stale, synthetic, pingStorage)
   const globalPingSummary = page === 'nodes' && ping.catalogBatch ? '' : ping.summary
   function open(next: ModalState, button: HTMLElement) {
     if (running.current) return
@@ -152,6 +231,10 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
   }
   function close() { setModal(null); setActionError(null) }
   function restoreFocus() {
+    if (focusRenamedGroup.current) {
+      focusRenamedGroup.current = false
+      if (selectedGroupButton.current) { selectedGroupButton.current.focus(); return }
+    }
     if (opener.current?.isConnected && !opener.current.matches(':disabled')) opener.current.focus()
     else main.current?.focus()
   }
@@ -162,6 +245,7 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
   }
   function navigate(next: typeof page) {
     if (modal) return
+    if (next !== page) setGroupFilter(null)
     setPage(next); setActionError(null); setNotice('')
     main.current?.focus({ preventScroll: true }); document.scrollingElement?.scrollTo({ top: 0 })
   }
@@ -206,21 +290,24 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
     })
   }
   function runBindingMutation(label: string, saved: string, request: () => Promise<ApiResult<BindingMutationDto>>) {
-    if (busy || running.current || !state) return
+    if (writesBlocked || running.current || !state) return
     standalone.beforeBindingMutation()
     void run(label, request, {
       after: ({ bindingApply, ...nextState }) => {
         publish(nextState)
         close()
-        switch (bindingApply?.outcome) {
-          case 'applied': setNotice(`${saved}；独立端口配置已应用。`); break
-          case 'unconfigured': setNotice(`${saved}；尚未配置可信内核，未应用到独立端口。`); break
-          case 'stopped': setNotice(`${saved}；独立端口本次已停止，未自动启动。`); break
-          case 'failed': setActionError(`${saved}；未能应用独立端口配置。${bindingApply.issue ? standaloneIssues[bindingApply.issue] : '请在设置中查看独立端口状态。'}`); break
-          default: setNotice(nextState.revision === state.revision ? '端口没有更改。' : `${saved}。`)
+        if (bindingApply?.outcome === 'pending') {
+          trackPendingBinding(bindingStorage, nextState.revision, true)
+          setBindingFeedback({ revision: nextState.revision, saved, receipt: bindingApply })
+        } else if (bindingApply?.outcome === 'failed') {
+          setActionError(bindingApplyMessage(saved, bindingApply))
+        } else {
+          setNotice(bindingApply ? bindingApplyMessage(saved, bindingApply) : nextState.revision === state.revision ? '端口没有更改。' : `${saved}。`)
         }
       },
-      settled: standalone.afterBindingMutation,
+      settled: value => {
+        if (value?.bindingApply?.outcome !== 'pending' && currentBindingFeedback?.receipt.outcome !== 'pending') refreshAfterBinding()
+      },
     })
   }
   function moveBinding(request: Omit<Parameters<RendererAdapter['moveBinding']>[0], 'expectedRevision'>) {
@@ -294,55 +381,83 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
       <header className="topbar"><div>工作空间 <span>/</span> <strong>{currentPage.title}</strong></div><span className="demo-badge">{synthetic ? <FlaskConical size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}{synthetic ? '合成数据 · 交互预览' : '桌面 · 独立运行'}</span></header>
       <main id="main-content" ref={main} tabIndex={-1}>
         {page === 'ports' && <PortHeading disabled={busy} reason={busy ? busyReason : undefined} onAdd={button => open({ kind: 'binding' }, button)} />}
-        {page === 'subscriptions' && <SubscriptionHeading busy={subscriptionsBusy || downloadBlocked} hasSources={!!state?.sources.length} onAdd={button => open({ kind: 'subscription' }, button)} onUpdate={() => updateSubscriptions()} />}
-        {page === 'settings' && <section className="page-heading"><div><div className="eyebrow">PREFERENCES</div><h1>设置<span className="title-dot">.</span></h1><p>管理独立端口、可信内核与本机窗口行为。</p></div></section>}
+        {page === 'subscriptions' && <SubscriptionHeading busy={subscriptionsBusy || applyPending || downloadBlocked} hasSources={!!state?.sources.length} onAdd={button => open({ kind: 'subscription' }, button)} onUpdate={() => updateSubscriptions()} />}
+        {page === 'settings' && <section className="page-heading"><div><div className="eyebrow">PREFERENCES</div><h1>设置<span className="title-dot">.</span></h1><p>管理独立端口、可信内核、测速站点与本机窗口行为。</p></div></section>}
         {operation && operation !== pingAction && (commandPending !== 'setTray' || page !== 'settings') && !modal && <div className="operation-progress context-note" role="status"><Loader2 aria-hidden="true" size={15} className="spin" />正在{operation}…</div>}
         {modal?.kind !== 'picker' && <div role="status" aria-atomic="true" className={globalPingSummary ? 'context-note ping-summary' : 'sr-only'}>{globalPingSummary}</div>}
+        {currentBindingFeedback && (currentBindingFeedback.receipt.outcome === 'failed'
+          ? <div className="inline-error" role="alert">{bindingApplyMessage(currentBindingFeedback.saved, currentBindingFeedback.receipt)}</div>
+          : <div className="context-note notice" role="status" aria-atomic="true">
+            {currentBindingFeedback.receipt.outcome === 'pending' ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Check size={15} aria-hidden="true" />}
+            {bindingApplyMessage(currentBindingFeedback.saved, currentBindingFeedback.receipt)}
+          </div>)}
         {notice && <div className="context-note notice" role="status"><Check size={15} aria-hidden="true" />{notice}</div>}
         {actionError && !modal && <div className="inline-error" role="alert">{actionError}</div>}
         {loadError ? <div className={state ? 'inline-error' : 'state-card'} role="alert"><CircleAlert aria-hidden="true" size={state ? 16 : 30} /><h2>{state ? '正在显示旧记录' : '暂时无法载入'}</h2><p>{loadError}</p><button className="button subtle" disabled={!!operation} onClick={reload}>重新载入工作空间</button></div> : !state ? <section className="loading-state" aria-label="正在载入工作空间" aria-busy="true"><div role="status"><Loader2 className="spin" size={17} aria-hidden="true" />正在载入工作空间…</div>{[0, 1, 2, 3].map(index => <div className="skeleton" key={index} />)}</section> : null}
         {state && stale && !loadError && <div className="context-note">工作空间可能已变化。 <button className="button subtle" disabled={!!operation} onClick={reload}>重新载入工作空间</button></div>}
-        {state && page === 'ports' && <Ports state={state} runtime={standalone.display.status} synthetic={synthetic} busy={busy} busyReason={busyReason} ping={ping}
-          onAdd={button => open({ kind: 'binding' }, button)} onEdit={(binding, button) => open({ kind: 'binding', binding }, button)} onDelete={(binding, button) => open({ kind: 'delete', binding }, button)} onPicker={(binding, button) => open({ kind: 'picker', binding }, button)} onMove={moveBinding} />}
+        {state && page === 'ports' && <Ports state={state} runtime={standaloneDisplay.status} synthetic={synthetic} busy={busy} busyReason={busyReason} applyPending={applyPending} ping={ping}
+          onAdd={button => open({ kind: 'binding' }, button)} onEdit={(binding, button) => open({ kind: 'binding', binding }, button)} onDelete={(binding, button) => open({ kind: 'delete', binding }, button)} onPicker={(binding, button) => open({ kind: 'picker', binding }, button)} onMove={moveBinding}
+          groupFilter={groupFilter} onGroupFilter={setGroupFilter} selectedGroupButton={selectedGroupButton}
+          onRename={(from, button) => open({ kind: 'renameBindingGroup', from }, button)} />}
         {state && page === 'nodes' && <Nodes state={state} ping={ping} onSubscriptions={() => navigate('subscriptions')} />}
         {state && page === 'subscriptions' && <>
-          <QuickSubscriptionForm disabled={subscriptionsBusy || downloadBlocked} downloadBlocked={downloadBlocked} onSave={saveSubscription} />
+          <QuickSubscriptionForm disabled={subscriptionsBusy || applyPending || downloadBlocked} downloadBlocked={downloadBlocked} onSave={saveSubscription} />
           <SubscriptionRouteSummary route={subscriptionRoute} target={routeTarget} busy={subscriptionsBusy} onEdit={button => open({ kind: 'subscriptionRoute' }, button)} />
-          <Subscriptions sources={state.sources} unavailable={unavailableBySource} busy={subscriptionsBusy} downloadBlocked={downloadBlocked} manualOnlyRoute={manualOnlyRoute} outcomes={updates} onAdd={button => open({ kind: 'subscription' }, button)}
+          <Subscriptions sources={state.sources} unavailable={unavailableBySource} busy={subscriptionsBusy || applyPending} downloadBlocked={downloadBlocked} manualOnlyRoute={manualOnlyRoute} outcomes={updates} onAdd={button => open({ kind: 'subscription' }, button)}
             onEdit={(source, button) => open({ kind: 'subscription', source }, button)} onDelete={(source, button) => open({ kind: 'deleteSubscription', source }, button)} onUpdate={updateSubscriptions} />
         </>}
         {page === 'settings' && <>
-          <StandaloneRuntime {...standalone} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} hasBindings={!!state?.portBindings.some(binding => binding.nodeId !== null)} trayFeedback={trayFeedback} onConfirm={openStandalone} />
+          <StandaloneRuntime {...standalone} display={standaloneDisplay} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} hasBindings={!!state?.portBindings.some(binding => binding.nodeId !== null)} trayFeedback={trayFeedback} onConfirm={openStandalone} />
+          {state && <PingSettings url={state.pingUrl} disabled={writesBlocked} pending={operation === '保存测速站点'} onSave={url => {
+            void run('保存测速站点', () => adapter.setPingUrl({ expectedRevision: state.revision, url }), {
+              after: value => { publish(value); setNotice('已保存测速站点。') },
+            })
+          }} />}
           <StandaloneSettings status={standalone.status} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} trayPending={commandPending === 'setTray'} trayFeedback={trayFeedback}
             onForget={button => openStandalone('forgetCore', button)} onCommand={command => manageStandalone(command.action, command.action === 'setTray' ? command.enabled : undefined)} />
         </>}
       </main>
     </div>
-    {state && <NodePicker binding={modal?.kind === 'picker' ? modal.binding : null} nodes={state.nodes} sources={state.sources} synthetic={synthetic} busy={!!operation} blocked={busy} ping={ping} error={actionError}
+    {state && <NodePicker binding={modal?.kind === 'picker' ? modal.binding : null} nodes={state.nodes} sources={state.sources} synthetic={synthetic} busy={!!operation} blocked={writesBlocked} applyReason={applyReason} ping={ping} error={actionError}
       onClose={close} onRestoreFocus={restoreFocus} onSelect={nodeId => {
         if (modal?.kind !== 'picker' || busy) return
         const binding = modal.binding
         if (!state.nodes.some(node => node.id === nodeId && !assignmentBlocker(node))) return
         runBindingMutation('保存节点绑定', `端口 ${binding.port} 的节点绑定已保存`, () => adapter.selectNode({ expectedRevision: state.revision, bindingId: binding.id, nodeId }))
       }} />}
-    {state && modal?.kind === 'binding' && <BindingForm binding={modal.binding} state={state} error={actionError} busy={!!operation} disabled={busy} onClose={close} onRestoreFocus={restoreFocus}
+    {state && modal?.kind === 'binding' && <BindingForm binding={modal.binding} state={state} error={actionError} busy={!!operation} disabled={busy} applyReason={applyReason} onClose={close} onRestoreFocus={restoreFocus}
       onSave={binding => runBindingMutation('保存端口', `端口 ${binding.port} 已保存`, () => adapter.saveBinding({ expectedRevision: state.revision, binding }))} />}
-    {state && modal?.kind === 'subscriptionRoute' && <SubscriptionRouteForm route={subscriptionRoute} directory={state} busy={!!operation} disabled={busy} error={actionError} onClose={close} onRestoreFocus={restoreFocus}
+    {state && modal?.kind === 'renameBindingGroup' && <BindingGroupForm from={modal.from}
+      groups={state.portBindings.flatMap(binding => binding.group ? [binding.group] : [])}
+      busy={!!operation} disabled={busy} applyReason={applyReason} error={actionError}
+      onClose={close} onRestoreFocus={restoreFocus} onSave={to => {
+        const from = modal.from
+        void run('重命名端口分组', () => adapter.renameBindingGroup({ expectedRevision: state.revision, from, to }), {
+          after: value => {
+            publish(value)
+            setGroupFilter(to)
+            focusRenamedGroup.current = true
+            close()
+            setNotice(from === to ? '分组名称没有更改。' : '端口分组已重命名。')
+          },
+        })
+      }} />}
+    {state && modal?.kind === 'subscriptionRoute' && <SubscriptionRouteForm route={subscriptionRoute} directory={state} busy={!!operation} disabled={writesBlocked} error={actionError} onClose={close} onRestoreFocus={restoreFocus}
       onReload={stale ? () => { close(); reload() } : undefined} onSave={route => {
         void run('保存下载方式', () => adapter.setSubscriptionRoute({ expectedRevision: state.revision, route }), { after: value => {
           if (value.revision <= state.revision || !sameSubscriptionRoute(value.subscriptionRoute ?? directSubscriptionRoute, route)) throw new Error('Unexpected subscription route result')
           publish(value); close(); setNotice('已保存订阅下载方式。')
         } })
       }} />}
-    {state && modal?.kind === 'subscription' && <SubscriptionForm source={modal.source} busy={!!operation} disabled={busy} downloadBlocked={downloadBlocked} manualOnlyRoute={manualOnlyRoute} error={actionError} onClose={close} onRestoreFocus={restoreFocus}
+    {state && modal?.kind === 'subscription' && <SubscriptionForm source={modal.source} busy={!!operation} disabled={writesBlocked} downloadBlocked={downloadBlocked} manualOnlyRoute={manualOnlyRoute} error={actionError} onClose={close} onRestoreFocus={restoreFocus}
       onReload={stale ? () => { close(); reload() } : undefined} onSave={request => saveSubscription(request, true)} />}
     {state && modal?.kind === 'deleteSubscription' && <Modal title={`删除订阅「${modal.source.subscriptionName}」？`} description="此操作删除订阅及其草稿节点；仍有端口绑定时不会删除。" onClose={close} onRestoreFocus={restoreFocus} locked={!!operation}>
-      <ModalBody pending={!!operation} error={actionError}>{routeTarget?.source?.id === modal.source.id && <p className="warning-text">删除后，已选的订阅下载节点将不可用。你需要重新选择下载方式。</p>}</ModalBody><footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>取消</button><button className="button primary" disabled={busy} onClick={() => {
+      <ModalBody pending={!!operation} error={actionError}>{routeTarget?.source?.id === modal.source.id && <p className="warning-text">删除后，已选的订阅下载节点将不可用。你需要重新选择下载方式。</p>}</ModalBody><footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>取消</button><button className="button primary" disabled={writesBlocked} onClick={() => {
         const id = modal.source.id
         void run('删除订阅', () => adapter.deleteSubscription({ expectedRevision: state.revision, id }), { after: value => { publish(value); clearOutcome(id); close(); setNotice('已删除订阅；运行配置未变。') } })
       }}>确认删除订阅</button></footer></Modal>}
     {state && modal?.kind === 'delete' && <Modal title={`删除端口 ${modal.binding.port}？`} description="删除已保存的端口。若独立内核正在使用此配置，自动应用时可能中断现有连接。" onClose={close} onRestoreFocus={restoreFocus} locked={!!operation}>
-      <ModalBody pending={!!operation} error={actionError}>{modal.binding.draftTarget && <p>草稿目标：{modal.binding.draftTarget.nodeName}</p>}</ModalBody><footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>取消</button><button className="button primary" disabled={busy} onClick={() => {
+      <ModalBody pending={!!operation} error={actionError}>{modal.binding.draftTarget && <p>草稿目标：{modal.binding.draftTarget.nodeName}</p>}{applyReason && <p role="status">{applyReason}</p>}</ModalBody><footer className="dialog-footer"><button className="button subtle" disabled={!!operation} onClick={close}>取消</button><button className="button primary" disabled={writesBlocked} onClick={() => {
         const { id, port } = modal.binding
         runBindingMutation('删除端口', `端口 ${port} 已删除`, () => adapter.deleteBinding({ expectedRevision: state.revision, bindingId: id }))
       }}>确认删除草稿</button></footer></Modal>}
@@ -356,8 +471,8 @@ function Workspace({ adapter, mode, scenario = 'normal', onScenarioChange }: Man
   </div>
 }
 
-function BindingForm({ binding, state, error, busy, disabled, onClose, onRestoreFocus, onSave }: {
-  binding?: BindingDto; state: ManagerStateDto; error: string | null; busy: boolean; disabled: boolean
+function BindingForm({ binding, state, error, busy, disabled, applyReason, onClose, onRestoreFocus, onSave }: {
+  binding?: BindingDto; state: ManagerStateDto; error: string | null; busy: boolean; disabled: boolean; applyReason: string | null
   onClose: () => void; onRestoreFocus: () => void; onSave: (draft: Parameters<RendererAdapter['saveBinding']>[0]['binding']) => void
 }) {
   const [port, setPort] = useState(binding ? String(binding.port) : '')
@@ -372,7 +487,7 @@ function BindingForm({ binding, state, error, busy, disabled, onClose, onRestore
   const groups = [...new Set(state.portBindings.map(item => item.group).filter((value): value is string => !!value))].sort((a, b) => a.localeCompare(b))
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (disabled) return
+    if (disabled || applyReason) return
     const number = Number(port)
     if (!/^\d+$/.test(port) || !Number.isInteger(number) || number < 1 || number > 65_535) { setInvalidField('port'); setValidation('请输入 1–65535 之间的唯一整数端口。'); return }
     if (state.portBindings.some(item => item.port === number && item.id !== binding?.id)) { setInvalidField('port'); setValidation('此端口已存在，请使用其他端口。'); return }
@@ -396,8 +511,8 @@ function BindingForm({ binding, state, error, busy, disabled, onClose, onRestore
       <label>端口名称<input maxLength={256} value={label} disabled={disabled} onChange={event => setLabel(event.target.value)} placeholder="例如 日常工作" /></label>
       <label><span id={`${descriptionHelpId}-label`}>端口描述</span><input aria-labelledby={`${descriptionHelpId}-label`} maxLength={1024} value={description} disabled={disabled} aria-describedby={descriptionHelpId} aria-invalid={invalidField === 'description' || undefined} onChange={event => { setDescription(event.target.value); setValidation(''); setInvalidField(null) }} placeholder="例如 供工作环境使用" /><small id={descriptionHelpId}>可选，最多 1024 个字符。</small></label>
       <label>端口分组<input maxLength={128} list={`${groupHelpId}-options`} value={group} disabled={disabled} aria-describedby={groupHelpId} aria-invalid={invalidField === 'group' || undefined} onChange={event => { setGroup(event.target.value); setValidation(''); setInvalidField(null) }} placeholder="选择已有分组或输入新名称" /><datalist id={`${groupHelpId}-options`}>{groups.map(name => <option key={name} value={name} />)}</datalist><small id={groupHelpId}>选择已有分组或输入新名称；留空则不分组。最多 128 个字符。</small></label>
-      <ModalBody pending={busy} error={validation || error} />
-    </div><footer className="dialog-footer"><button className="button subtle" type="button" disabled={busy} onClick={onClose}>取消</button><button className="button primary" type="submit" disabled={disabled || !port}>{binding ? '保存草稿端口' : '添加空端口'}</button></footer></form>
+      <ModalBody pending={busy} error={validation || error}>{applyReason && <p role="status">{applyReason}</p>}</ModalBody>
+    </div><footer className="dialog-footer"><button className="button subtle" type="button" disabled={busy} onClick={onClose}>取消</button><button className="button primary" type="submit" disabled={disabled || !!applyReason || !port}>{binding ? '保存草稿端口' : '添加空端口'}</button></footer></form>
   </Modal>
 }
 

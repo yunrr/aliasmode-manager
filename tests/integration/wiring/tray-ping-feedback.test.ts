@@ -372,7 +372,7 @@ it('measures an unbound Ping batch directly and returns ordered results only aft
   const cleanup = deferred<void>()
   temporary.stop.mockImplementationOnce(async () => { await cleanup.promise; temporary.exit() })
   host.launch.mockRejectedValueOnce(new Error(diagnostic)).mockResolvedValueOnce(temporary)
-  host.probe.mockResolvedValueOnce({ status: 'ok', delayMs: 21 }).mockResolvedValueOnce({ status: 'timeout', delayMs: null })
+  host.probe.mockResolvedValueOnce({ status: 'ok', delayMs: 21, totalMs: 84 }).mockResolvedValueOnce({ status: 'timeout', delayMs: null })
   await boot()
   expect(await getStatus()).toMatchObject({ ok: true, value: { issue: 'launchFailed' } })
   const settled = vi.fn()
@@ -383,7 +383,7 @@ it('measures an unbound Ping batch directly and returns ordered results only aft
     expect(settled).not.toHaveBeenCalled()
   } finally { cleanup.resolve(undefined) }
   expect(await reply).toEqual({ ok: true, value: { results: [
-    { nodeId: id(3), status: 'ok', delayMs: 21 }, { nodeId: id(2), status: 'timeout', delayMs: null },
+    { nodeId: id(3), status: 'ok', delayMs: 21, totalMs: 84 }, { nodeId: id(2), status: 'timeout', delayMs: null },
   ] } })
   const { config, ports } = host.launch.mock.calls[1][1]
   expect(new Set(ports).size).toBe(2)
@@ -461,7 +461,7 @@ it('rejects Ping on temporary supervision loss and cleans only the isolated owne
   const normal = owned()
   const temporary = owned()
   host.launch.mockResolvedValueOnce(normal).mockResolvedValueOnce(temporary)
-  const pendingProbe = deferred<{ status: 'ok'; delayMs: number }>()
+  const pendingProbe = deferred<{ status: 'ok'; delayMs: number; totalMs: number }>()
   host.probe.mockReturnValue(pendingProbe.promise)
   await boot()
   const reply = invoke('pingNodes', ping)
@@ -470,7 +470,7 @@ it('rejects Ping on temporary supervision loss and cleans only the isolated owne
     temporary.supervision.abort(new Error(diagnostic))
     expect(host.probe.mock.calls.every(([, signal]) => signal.aborted)).toBe(true)
     assertPingError(await reply, 'PING_FAILED')
-  } finally { pendingProbe.resolve({ status: 'ok', delayMs: 16 }) }
+  } finally { pendingProbe.resolve({ status: 'ok', delayMs: 16, totalMs: 64 }) }
 
   expect(temporary.stop).toHaveBeenCalledTimes(1)
   expect(normal.stop).not.toHaveBeenCalled()

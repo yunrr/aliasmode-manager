@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { PingUrlSchema } from './ping-target.js'
 
 export const MAX_SOURCES = 100
 export const MAX_NODES_PER_SOURCE = 5_000
@@ -55,7 +56,7 @@ export const SubscriptionUrlSchema = z.string().max(8192).refine((value) => {
 export const ErrorCodeSchema = z.enum([
   'INVALID_REQUEST', 'VALIDATION_FAILED', 'INTERNAL_ERROR', 'NOT_READY', 'NOT_FOUND',
   'REVISION_CONFLICT', 'BUSY', 'STORAGE_ENCRYPTION_UNAVAILABLE', 'STORAGE_READ_FAILED', 'STORAGE_DECRYPT_FAILED',
-  'STORAGE_CORRUPT', 'STORAGE_WRITE_FAILED', 'PORT_CONFLICT', 'PORT_DUPLICATE',
+  'STORAGE_CORRUPT', 'STORAGE_WRITE_FAILED', 'PORT_CONFLICT', 'PORT_DUPLICATE', 'GROUP_DUPLICATE',
   'NODE_NAME_AMBIGUOUS', 'CORE_SEMANTICS_UNVERIFIED', 'APPROVAL_UNAVAILABLE', 'CANCELLED',
   'SUBSCRIPTION_URL', 'SUBSCRIPTION_FETCH', 'SUBSCRIPTION_FORMAT', 'SUBSCRIPTION_LIMIT',
   'SUBSCRIPTION_EMPTY', 'SUBSCRIPTION_HTML', 'SUBSCRIPTION_PROVIDER', 'SUBSCRIPTION_PARTIAL', 'SUBSCRIPTION_AUTH',
@@ -81,6 +82,7 @@ const errorMessages: Record<ErrorCode, string> = {
   STORAGE_WRITE_FAILED: '无法安全保存本地数据。',
   PORT_CONFLICT: '监听端口已被占用，请更换端口后重试。',
   PORT_DUPLICATE: '端口已绑定，请选择其他端口。',
+  GROUP_DUPLICATE: '分组名称已存在，请使用其他名称。',
   NODE_NAME_AMBIGUOUS: '同一订阅有重名节点，无法确认目标。',
   CORE_SEMANTICS_UNVERIFIED: '无法确认当前配置可由独立内核运行。',
   APPROVAL_UNAVAILABLE: '无法显示确认，请返回桌面窗口后重试。',
@@ -205,7 +207,9 @@ export const ManagerStateDtoSchema = z.strictObject({
   nodes: z.array(NodeDtoSchema).max(MAX_NODES),
   portBindings: z.array(BindingDtoSchema).max(MAX_BINDINGS),
   subscriptionRoute: SubscriptionRouteSchema.optional(),
-}).refine((state) => !Object.hasOwn(state, 'subscriptionRoute') || state.subscriptionRoute !== undefined)
+  pingUrl: PingUrlSchema.optional(),
+  pingTargetId: UUIDSchema.optional(),
+}).refine((state) => Object.values(state).every((value) => value !== undefined))
 
 export type ManagerStateDto = z.infer<typeof ManagerStateDtoSchema>
 export type SourceDto = z.infer<typeof SourceDtoSchema>
@@ -230,8 +234,12 @@ export const PingNodesRequestSchema = z.strictObject({
   nodeIds: z.array(UUIDSchema).min(1).max(MAX_NODES).refine(distinctIds),
 })
 
+const PingTimeSchema = z.number().int().min(1).max(65_535)
+
 export const NodePingResultDtoSchema = z.discriminatedUnion('status', [
-  z.strictObject({ nodeId: UUIDSchema, status: z.literal('ok'), delayMs: z.number().int().min(1).max(65_535) }),
+  z.strictObject({
+    nodeId: UUIDSchema, status: z.literal('ok'), delayMs: PingTimeSchema, totalMs: PingTimeSchema.optional(),
+  }).refine((result) => result.totalMs === undefined ? !Object.hasOwn(result, 'totalMs') : result.totalMs >= result.delayMs),
   z.strictObject({ nodeId: UUIDSchema, status: z.enum(['timeout', 'failed', 'unverified', 'unavailable']), delayMs: z.null() }),
 ])
 
@@ -286,10 +294,14 @@ export const StandaloneCommandSchema = z.discriminatedUnion('action', [
 export type StandaloneStatus = z.infer<typeof StandaloneStatusSchema>
 export type StandaloneCommand = z.infer<typeof StandaloneCommandSchema>
 
-export const BindingApplyDtoSchema = z.strictObject({
+const FinalBindingApplyDtoSchema = z.strictObject({
   outcome: z.enum(['applied', 'unconfigured', 'stopped', 'failed']),
   issue: StandaloneStatusSchema.shape.issue,
 })
+export const BindingApplyDtoSchema = z.discriminatedUnion('outcome', [
+  FinalBindingApplyDtoSchema,
+  z.strictObject({ outcome: z.literal('pending'), issue: z.null() }),
+])
 export const BindingMutationDtoSchema = ManagerStateDtoSchema.safeExtend({
   bindingApply: BindingApplyDtoSchema.optional(),
 }).refine((state) => !Object.hasOwn(state, 'bindingApply') || state.bindingApply !== undefined)
@@ -300,6 +312,8 @@ const BindingMovePositionSchema = z.enum(['before', 'after'])
 export type BindingMovePosition = z.infer<typeof BindingMovePositionSchema>
 
 const revisionFields = { expectedRevision: RevisionSchema }
+const bindingRevisionFields = { ...revisionFields, deferApply: z.literal(true).optional() }
+const NonemptyBindingGroupSchema = BindingGroupSchema.refine((group) => group.length > 0)
 const SaveSubscriptionRequestSchema = z.strictObject({
   ...revisionFields,
   id: UUIDSchema.optional(),
@@ -312,9 +326,15 @@ export const ManagerApiSchemas = {
   getState: { request: EmptyRequestSchema, response: SafeResultSchema(ManagerStateDtoSchema) },
   getStandalone: { request: EmptyRequestSchema, response: SafeResultSchema(StandaloneStatusSchema) },
   manageStandalone: { request: StandaloneCommandSchema, response: SafeResultSchema(StandaloneStatusSchema) },
-  saveBinding: { request: z.strictObject({ ...revisionFields, binding: BindingDraftSchema }), response: SafeResultSchema(BindingMutationDtoSchema) },
-  selectNode: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema, nodeId: UUIDSchema.nullable() }), response: SafeResultSchema(BindingMutationDtoSchema) },
-  deleteBinding: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  saveBinding: { request: z.strictObject({ ...bindingRevisionFields, binding: BindingDraftSchema }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  selectNode: { request: z.strictObject({ ...bindingRevisionFields, bindingId: UUIDSchema, nodeId: UUIDSchema.nullable() }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  deleteBinding: { request: z.strictObject({ ...bindingRevisionFields, bindingId: UUIDSchema }), response: SafeResultSchema(BindingMutationDtoSchema) },
+  waitBindingApply: { request: z.strictObject(revisionFields), response: SafeResultSchema(FinalBindingApplyDtoSchema) },
+  renameBindingGroup: {
+    request: z.strictObject({ ...revisionFields, from: NonemptyBindingGroupSchema, to: NonemptyBindingGroupSchema }),
+    response: SafeResultSchema(ManagerStateDtoSchema),
+  },
+  setPingUrl: { request: z.strictObject({ ...revisionFields, url: PingUrlSchema }), response: SafeResultSchema(ManagerStateDtoSchema) },
   moveBinding: { request: z.strictObject({ ...revisionFields, bindingId: UUIDSchema, anchorId: UUIDSchema, position: BindingMovePositionSchema }), response: SafeResultSchema(ManagerStateDtoSchema) },
   pingNodes: { request: PingNodesRequestSchema, response: SafeResultSchema(NodePingBatchDtoSchema) },
   saveSubscription: { request: SaveSubscriptionRequestSchema, response: SafeResultSchema(ManagerStateDtoSchema) },
@@ -335,6 +355,9 @@ export interface ManagerApi {
   saveBinding(request: z.infer<typeof ManagerApiSchemas.saveBinding.request>): Promise<ApiResult<BindingMutationDto>>
   selectNode(request: z.infer<typeof ManagerApiSchemas.selectNode.request>): Promise<ApiResult<BindingMutationDto>>
   deleteBinding(request: z.infer<typeof ManagerApiSchemas.deleteBinding.request>): Promise<ApiResult<BindingMutationDto>>
+  waitBindingApply(request: z.infer<typeof ManagerApiSchemas.waitBindingApply.request>): Promise<ApiResult<BindingApplyDto>>
+  renameBindingGroup(request: z.infer<typeof ManagerApiSchemas.renameBindingGroup.request>): Promise<ApiResult<ManagerStateDto>>
+  setPingUrl(request: z.infer<typeof ManagerApiSchemas.setPingUrl.request>): Promise<ApiResult<ManagerStateDto>>
   moveBinding(request: z.infer<typeof ManagerApiSchemas.moveBinding.request>): Promise<ApiResult<ManagerStateDto>>
   pingNodes(request: PingNodesRequest, onResult?: (result: NodePingResultDto) => void): Promise<ApiResult<NodePingBatchDto>>
   saveSubscription(request: SaveSubscriptionRequest): Promise<ApiResult<ManagerStateDto>>

@@ -19,6 +19,75 @@ function deferred() {
 }
 
 describe('independent node Ping', () => {
+  it('restores final desktop successes, requests only batch misses, and always sends explicit retests', async () => {
+    const data = createDemoState()
+    const [first, second, third] = data.nodes.map(node => node.id)
+    const demo = createDemoAdapter()
+    const entries = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => entries.get(key) ?? null,
+      setItem: vi.fn((key: string, value: string) => { entries.set(key, value) }),
+      removeItem: (key: string) => { entries.delete(key) },
+    }
+    const sample = { ...delay(first, 41), totalMs: 72 }
+    const pending = deferred()
+    const timeout = { nodeId: second, status: 'timeout', delayMs: null } as const
+    const pingNodes = vi.fn<ManagerApi['pingNodes']>()
+      .mockResolvedValueOnce(ok({ results: [sample] }))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(ok({ results: [delay(second)] }))
+      .mockResolvedValueOnce(ok({ results: [delay(first, 55)] }))
+    const adapter = { ...demo, getStandalone: ready, pingNodes }
+    const firstWindow = render(<ManagerView adapter={adapter} mode="desktop" pingStorage={storage} />)
+    const trigger = 'Ping 端口 10808 的草稿目标'
+    await waitFor(() => expect(nav(trigger)).toBeEnabled())
+    fireEvent.click(nav(trigger))
+    expect(await port(10808).findByText('全程 72 ms')).toBeVisible()
+    firstWindow.unmount()
+    render(<ManagerView adapter={adapter} mode="desktop" pingStorage={storage} />)
+    await waitFor(() => expect(nav('批量 Ping')).toBeEnabled())
+    expect(nav(`重测 ${trigger}`)).toHaveAccessibleDescription('41 ms 全程 72 ms')
+    fireEvent.click(nav('批量 Ping'))
+    expect(pingNodes.mock.calls[1]?.[0]).toEqual({ expectedRevision: 12, nodeIds: [second, third] })
+    const progress = pingNodes.mock.calls[1]?.[1]
+    act(() => progress?.(delay(third)))
+    await port(10813).findByText('83 ms')
+    expect(storage.setItem).toHaveBeenCalledTimes(1)
+    await act(async () => pending.resolve(ok({ results: [timeout, delay(third)] })))
+    fireEvent.click(nav('批量 Ping'))
+    expect(pingNodes.mock.calls[2]?.[0].nodeIds).toEqual([second])
+    await screen.findByText(/复用 2 个近期成功结果/)
+    fireEvent.click(nav('批量 Ping'))
+    expect(pingNodes).toHaveBeenCalledTimes(3)
+    expect(screen.getByText(/复用 3 个近期成功结果/)).toBeVisible()
+    fireEvent.click(nav(`重测 ${trigger}`))
+    expect(pingNodes).toHaveBeenNthCalledWith(4, { expectedRevision: 12, nodeIds: [first] })
+    expect(await port(10808).findByText('55 ms')).toBeVisible()
+  })
+
+  it('labels the previous cached result after cancelling an explicit retest and leaves its expiry untouched', async () => {
+    const id = createDemoState().nodes[0].id
+    const cancelled = deferred()
+    const pingNodes = vi.fn<ManagerApi['pingNodes']>()
+      .mockResolvedValueOnce(ok({ results: [delay(id, 41)] }))
+      .mockReturnValueOnce(cancelled.promise)
+    render(<ManagerView adapter={{ ...createDemoAdapter(), getStandalone: ready, pingNodes }} mode="desktop" pingStorage={localStorage} />)
+    const trigger = 'Ping 端口 10808 的草稿目标'
+    await waitFor(() => expect(nav(trigger)).toBeEnabled())
+    fireEvent.click(nav(trigger))
+    await port(10808).findByText('41 ms')
+    const snapshot = Object.values(localStorage)
+    expect(snapshot).toHaveLength(1)
+    fireEvent.click(nav(`重测 ${trigger}`))
+    expect(pingNodes).toHaveBeenNthCalledWith(2, { expectedRevision: 12, nodeIds: [id] })
+    expect(port(10808).getByText('测量中')).toBeVisible()
+    expect(port(10808).queryByText('41 ms')).not.toBeInTheDocument()
+    await act(async () => cancelled.resolve({ ok: false, error: safeError('CANCELLED', 'ping', '') }))
+    expect(screen.getByText('已取消 Ping，未采用测量结果。已恢复上次成功的缓存结果。')).toBeVisible()
+    expect(port(10808).getByText('41 ms')).toBeVisible()
+    expect(Object.values(localStorage)).toEqual(snapshot)
+  })
+
   it('requires explicit trusted-core action in desktop mode; an awaiting port request is shared, not duplicated, and never invokes normal core management', async () => {
     const demo = createDemoAdapter()
     const pending = deferred()

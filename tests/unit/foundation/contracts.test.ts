@@ -4,6 +4,7 @@ import {
   StandaloneStatusSchema, SubscriptionRouteSchema, safeError, type ManagerStateDto,
 } from '../../../src/shared/contracts.js'
 import { IPC_CHANNELS } from '../../../src/shared/ipc-channels.js'
+import { DEFAULT_PING_URL, PING_PRESETS, PingUrlSchema } from '../../../src/shared/ping-target.js'
 import { AppStateSchema, createInitialAppState } from '../../../src/shared/state.js'
 
 const sourceId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -24,13 +25,14 @@ const state: ManagerStateDto = { revision: 1, sources: [source], nodes: [node], 
 const success = <T>(value: T) => ({ ok: true, value })
 
 describe('shared independent contracts', () => {
-  it('whitelists exactly twelve methods and their corresponding channels', () => {
+  it('whitelists exactly fifteen methods and their corresponding channels', () => {
     const expected = {
       getState: 'manager:get-state', getStandalone: 'manager:get-standalone', manageStandalone: 'manager:manage-standalone',
       saveBinding: 'manager:save-binding', selectNode: 'manager:select-node', deleteBinding: 'manager:delete-binding', moveBinding: 'manager:move-binding',
       pingNodes: 'manager:ping-nodes', saveSubscription: 'manager:save-subscription',
       deleteSubscription: 'manager:delete-subscription', updateSubscriptions: 'manager:update-subscriptions',
-      setSubscriptionRoute: 'manager:set-subscription-route',
+      setSubscriptionRoute: 'manager:set-subscription-route', renameBindingGroup: 'manager:rename-binding-group',
+      setPingUrl: 'manager:set-ping-url', waitBindingApply: 'manager:wait-binding-apply',
     }
     expect(IPC_CHANNELS).toEqual(expected)
     expect(Object.keys(ManagerApiSchemas).sort()).toEqual(Object.keys(expected).sort())
@@ -50,6 +52,83 @@ describe('shared independent contracts', () => {
     expect(selectNode.request.safeParse({ expectedRevision: 1, bindingId, nodeId, port: 4000 }).success).toBe(false)
     expect(deleteBinding.request.safeParse({ expectedRevision: 1, bindingId }).success).toBe(true)
     expect(deleteBinding.request.safeParse({ expectedRevision: 1, id: bindingId }).success).toBe(false)
+  })
+
+  it('allows deferral only for writes and accepts only final apply results from wait', () => {
+    const request = { expectedRevision: 1 }
+    const pending = { outcome: 'pending', issue: null }
+    const final = { outcome: 'applied', issue: null }
+    const { saveBinding, selectNode, deleteBinding, waitBindingApply } = ManagerApiSchemas
+    const writes = [
+      [saveBinding, { ...request, binding: { port: 4001, label: '', nodeId: null } }],
+      [selectNode, { ...request, bindingId, nodeId }],
+      [deleteBinding, { ...request, bindingId }],
+    ] as const
+    for (const [contract, write] of writes) {
+      expect(contract.request.parse(write)).toStrictEqual(write)
+      expect(contract.request.parse({ ...write, deferApply: true })).toStrictEqual({ ...write, deferApply: true })
+      expect(contract.request.safeParse({ ...write, deferApply: false }).success).toBe(false)
+      expect(contract.response.parse(success({ ...state, bindingApply: pending }))).toStrictEqual(success({ ...state, bindingApply: pending }))
+      expect(contract.response.safeParse(success({ ...state, bindingApply: { ...pending, issue: 'busy' } })).success).toBe(false)
+    }
+    expect(waitBindingApply.request.parse(request)).toStrictEqual(request)
+    expect(waitBindingApply.request.safeParse({ ...request, deferApply: true }).success).toBe(false)
+    expect(waitBindingApply.response.parse(success(final))).toStrictEqual(success(final))
+    expect(waitBindingApply.response.safeParse(success(pending)).success).toBe(false)
+    expect(waitBindingApply.response.safeParse(success({ ...final, revision: 1 })).success).toBe(false)
+  })
+
+  it('uses the existing group schema for both names and rejects empty rename requests', () => {
+    const { request } = ManagerApiSchemas.renameBindingGroup
+    const rename = { expectedRevision: 1, from: '全部', to: ' 日常 / 工作 ' }
+    expect(request.parse(rename)).toStrictEqual({ ...rename, to: '日常 / 工作' })
+    for (const invalid of [{ ...rename, from: '' }, { ...rename, to: '   ' }, { ...rename, to: './private' }, { ...rename, bindingId }]) {
+      expect(request.safeParse(invalid).success).toBe(false)
+    }
+  })
+
+  it('keeps optional Ping target fields strict in requests, v2 state and public responses', () => {
+    const v2 = createInitialAppState()
+    const { request, response } = ManagerApiSchemas.setPingUrl
+    const target = { pingUrl: DEFAULT_PING_URL, pingTargetId: sourceId }
+    expect(PING_PRESETS.map(({ url }) => url)).toStrictEqual([DEFAULT_PING_URL, 'https://cp.cloudflare.com/generate_204'])
+    expect(AppStateSchema.parse(v2)).toStrictEqual(v2)
+    expect(AppStateSchema.parse({ ...v2, ...target })).toStrictEqual({ ...v2, ...target })
+    expect(response.parse(success({ ...state, ...target }))).toStrictEqual(success({ ...state, ...target }))
+    expect(request.parse({ expectedRevision: 1, url: target.pingUrl })).toStrictEqual({ expectedRevision: 1, url: target.pingUrl })
+    expect(request.safeParse({ expectedRevision: 1, url: target.pingUrl, pingTargetId: sourceId }).success).toBe(false)
+    for (const invalid of [
+      { pingUrl: undefined }, { pingTargetId: undefined }, { pingTargetId: 'bad' },
+      { pingUrl: url }, { pingUrl: 'https://localhost/' }, { pingUrl: null }, { resolvedAddress: '8.8.8.8' },
+    ]) {
+      expect(AppStateSchema.safeParse({ ...v2, ...invalid }).success).toBe(false)
+      expect(response.safeParse(success({ ...state, ...invalid })).success).toBe(false)
+    }
+    for (const invalid of [
+      url, 'http://probe.example.net/', 'https://probe.example.net:444/', 'https://probe.example.net:/',
+      'https://user@probe.example.net/', 'https://probe.example.net/?', 'https://probe.example.net/#',
+      'https://probe.example.net/a%0d', 'https://probe.example.net/%E2%80%AE',
+      'https://localhost/', 'https://probe.home.arpa/', 'https://probe.internal/', 'https://127.1/',
+      'https://0x7f000001/', 'https://192.168.0.1/', 'https://100.64.0.1/', 'https://[::1]/',
+      'https://[::ffff:127.0.0.1]/', 'https://[fd00::1]/', 'https://[fe80::1]/', 'https://[2001:db8::1]/',
+      'https://probe.example.net/' + 'a'.repeat(2048),
+    ]) expect(PingUrlSchema.safeParse(invalid).success, invalid).toBe(false)
+    for (const valid of [DEFAULT_PING_URL, 'https://probe.example.net:443/a%20b', 'https://8.8.8.8/', 'https://[2606:4700::1111]/']) {
+      expect(PingUrlSchema.parse(valid)).toBe(valid)
+    }
+  })
+
+  it('carries optional total time only with a successful probe', () => {
+    const { response } = ManagerApiSchemas.pingNodes
+    const row = { nodeId, status: 'ok', delayMs: 42 }
+    const result = (entry: unknown) => success({ results: [entry] })
+    for (const valid of [row, { ...row, totalMs: 42 }, { ...row, totalMs: 100 }]) {
+      expect(response.parse(result(valid))).toStrictEqual(result(valid))
+    }
+    for (const invalid of [
+      { ...row, totalMs: 41 }, { ...row, totalMs: undefined }, { ...row, totalMs: Infinity },
+      { nodeId, status: 'timeout', delayMs: null, totalMs: 100 },
+    ]) expect(response.safeParse(result(invalid)).success).toBe(false)
   })
 
   it('accepts bounded optional descriptions and redacts sensitive public values', () => {

@@ -30,6 +30,8 @@ export function toManagerStateDto(state: AppState): ManagerStateDto {
   return {
     revision: state.revision, sources, nodes,
     ...(state.subscriptionRoute === undefined ? {} : { subscriptionRoute: SubscriptionRouteSchema.parse(state.subscriptionRoute) }),
+    ...(state.pingUrl === undefined ? {} : { pingUrl: state.pingUrl }),
+    ...(state.pingTargetId === undefined ? {} : { pingTargetId: state.pingTargetId }),
     portBindings: state.portBindings.map(({ id, port, label, description, group, nodeId }) => {
       const node = nodeId === null ? undefined : nodesById.get(nodeId)
       const sourceName = node && sourcesById.get(node.sourceId)

@@ -30,7 +30,7 @@
 .standalone-status .warning-text { color: var(--amber); }
 .standalone-badges, .standalone-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .standalone-actions { justify-content: flex-end; min-width: 0; }
-.standalone-actions p { width: 100%; text-align: end; }
+.standalone-actions p { flex-basis: 100%; text-align: end; }
 .standalone-state {
   display: inline-flex;
   gap: 5px;

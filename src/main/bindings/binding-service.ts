@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { renameBindingGroup } from '../../shared/binding-group.js'
 import { moveBindingOrder } from '../../shared/binding-order.js'
 import { ManagerApiSchemas, MAX_BINDINGS, safeError, type ApiResult, type ManagerApi, type SafeError } from '../../shared/contracts.js'
 import type { AppState, PortBinding } from '../../shared/state.js'
@@ -6,7 +7,7 @@ import { createNodeSupport } from '../standalone/compiler.js'
 import type { StateRepository } from '../storage/state-repository.js'
 
 type Repository = Pick<StateRepository, 'read' | 'mutate'>
-type BindingApi = Pick<ManagerApi, 'saveBinding' | 'deleteBinding' | 'selectNode' | 'moveBinding'>
+type BindingApi = Pick<ManagerApi, 'saveBinding' | 'deleteBinding' | 'selectNode' | 'moveBinding' | 'renameBindingGroup'>
 type Request<M extends keyof BindingApi> = Parameters<BindingApi[M]>[0]
 type Edit = (state: AppState) => ApiResult<boolean>
 
@@ -98,6 +99,17 @@ export class BindingService {
       if (reordered === state.portBindings) return changed(false)
       state.portBindings = reordered
       return changed(true)
+    })
+  }
+
+  async renameBindingGroup(request: Request<'renameBindingGroup'>): Promise<ApiResult<AppState>> {
+    const parsed = ManagerApiSchemas.renameBindingGroup.request.safeParse(request)
+    if (!parsed.success) return failure('INVALID_REQUEST')
+    const { expectedRevision, from, to } = parsed.data
+    return this.edit(expectedRevision, (state) => {
+      const result = renameBindingGroup(state.portBindings, from, to)
+      if (result === 'NOT_FOUND' || result === 'GROUP_DUPLICATE') return failure(result, result === 'NOT_FOUND')
+      return changed(result === 'renamed')
     })
   }
 

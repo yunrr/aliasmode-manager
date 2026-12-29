@@ -45,7 +45,8 @@ function mockApi(overrides: Partial<ManagerApi> = {}): ManagerApi {
     getStandalone: unavailable, manageStandalone: unavailable,
     saveBinding: unavailable, selectNode: unavailable, deleteBinding: unavailable, moveBinding: unavailable, pingNodes: unavailable,
     saveSubscription: unavailable, deleteSubscription: unavailable, updateSubscriptions: unavailable,
-    setSubscriptionRoute: unavailable, ...overrides,
+    setSubscriptionRoute: unavailable, renameBindingGroup: unavailable, setPingUrl: unavailable,
+    waitBindingApply: unavailable, ...overrides,
   }
 }
 
@@ -130,7 +131,7 @@ describe('narrow main-process IPC boundary', () => {
   })
 
   it('only sends strict, requested, unique progress from the fixed handler while the call is pending', async () => {
-    const result = { nodeId, status: 'ok', delayMs: 42 } as const
+    const result = { nodeId, status: 'ok', delayMs: 42, totalMs: 100 } as const
     const response = { ok: true, value: { results: [result] } } as const
     const work = deferred<Awaited<ReturnType<ManagerApi['pingNodes']>>>()
     const pingNodes = vi.fn<ManagerApi['pingNodes']>(() => work.promise)
@@ -199,6 +200,36 @@ describe('narrow main-process IPC boundary', () => {
       expect(handlers.size).toBe(0)
     },
   )
+
+  it('routes the new methods only through the trusted frame and validates their results', async () => {
+    const expectedRevision = 3
+    const target = { expectedRevision, url: 'https://cp.cloudflare.com/generate_204' }
+    const rename = { expectedRevision, from: '全部', to: '工作' }
+    const final = { ok: true as const, value: { outcome: 'applied' as const, issue: null } }
+    const snapshot = { ok: true as const, value: { ...emptyState, revision: 4, pingUrl: target.url, pingTargetId: sourceId } }
+    const setPingUrl = vi.fn<ManagerApi['setPingUrl']>().mockResolvedValue(snapshot)
+    const renameBindingGroup = vi.fn<ManagerApi['renameBindingGroup']>().mockResolvedValue(snapshot)
+    const waitBindingApply = vi.fn<ManagerApi['waitBindingApply']>().mockResolvedValue(final)
+    const { handlers, origin, dispose } = register(mockApi({ setPingUrl, renameBindingGroup, waitBindingApply }))
+    const set = handlers.get(IPC_CHANNELS.setPingUrl)!
+    const group = handlers.get(IPC_CHANNELS.renameBindingGroup)!
+    const wait = handlers.get(IPC_CHANNELS.waitBindingApply)!
+    for (const [invoke, input] of [[set, target], [group, rename], [wait, { expectedRevision }]] as const) {
+      expect(await invoke(trustedEvent(), input)).toMatchObject(rejected)
+      expect(await invoke(origin, { ...input, extra: true })).toMatchObject(rejected)
+    }
+    expect(await set(origin, { ...target, url: subscriptionUrl })).toMatchObject(rejected)
+    expect(await group(origin, { ...rename, to: ' ' })).toMatchObject(rejected)
+    expect(await set(origin, target)).toStrictEqual(snapshot)
+    expect(await group(origin, rename)).toStrictEqual(snapshot)
+    expect(await wait(origin, { expectedRevision })).toStrictEqual(final)
+    expect(setPingUrl).toHaveBeenCalledExactlyOnceWith(target)
+    expect(renameBindingGroup).toHaveBeenCalledExactlyOnceWith(rename)
+    expect(waitBindingApply).toHaveBeenCalledExactlyOnceWith({ expectedRevision })
+    waitBindingApply.mockResolvedValueOnce({ ok: true, value: { outcome: 'pending', issue: null } })
+    expect(await wait(origin, { expectedRevision })).toMatchObject(internal)
+    dispose()
+  })
 
   it('only dispatches strict move requests from the trusted frame and rejects apply data on move', async () => {
     const request = { expectedRevision: 0, bindingId: sourceId, anchorId: nodeId, position: 'before' } as const
@@ -318,10 +349,16 @@ describe('narrow main-process IPC boundary', () => {
     await api.manageStandalone(tray)
     await api.setSubscriptionRoute(route)
     await api.moveBinding(move)
+    const rename = { expectedRevision: 3, from: '全部', to: '工作' }
+    const target = { expectedRevision: 3, url: 'https://cp.cloudflare.com/generate_204' }
+    await api.renameBindingGroup(rename)
+    await api.setPingUrl(target)
+    await api.waitBindingApply(update)
     expect(electron.invoke.mock.calls).toEqual([
       ['manager:save-subscription', subscription], ['manager:update-subscriptions', update], ['manager:delete-subscription', deletion],
       ['manager:ping-nodes', ping], ['manager:get-state', {}], ['manager:get-standalone', {}], ['manager:manage-standalone', tray],
       ['manager:set-subscription-route', route], ['manager:move-binding', move],
+      ['manager:rename-binding-group', rename], ['manager:set-ping-url', target], ['manager:wait-binding-apply', update],
     ])
   })
 

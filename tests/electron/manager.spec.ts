@@ -51,7 +51,7 @@ async function verifyWindow(application: ElectronApplication) {
   expect(page.url() === documentUrl).toBe(true)
   expect(await page.evaluate(() => {
     const api = Reflect.get(window, 'managerApi') as ManagerApi | undefined
-    const allowed = ['deleteBinding', 'deleteSubscription', 'getStandalone', 'getState', 'manageStandalone', 'moveBinding', 'pingNodes', 'saveBinding', 'saveSubscription', 'selectNode', 'setSubscriptionRoute', 'updateSubscriptions']
+    const allowed = ['deleteBinding', 'deleteSubscription', 'getStandalone', 'getState', 'manageStandalone', 'moveBinding', 'pingNodes', 'renameBindingGroup', 'saveBinding', 'saveSubscription', 'selectNode', 'setPingUrl', 'setSubscriptionRoute', 'updateSubscriptions', 'waitBindingApply']
     return !!api && Object.isFrozen(api) && Object.keys(api).sort().join() === allowed.join() &&
       !Reflect.has(window, 'require') && !Reflect.has(window, 'process') && !Reflect.has(window, 'ipcRenderer')
   })).toBe(true)

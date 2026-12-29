@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type Ref } from 'react'
 import { ChevronDown, ChevronUp, CircleAlert, Clock3, GripVertical, Network, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import type { BindingDto, ManagerStateDto, StandaloneStatus } from '../shared/contracts'
 import { moveBindingOrder } from '../shared/binding-order'
@@ -15,23 +15,28 @@ interface PortsProps {
   synthetic: boolean
   busy: boolean
   busyReason: string
+  applyPending: boolean
   ping: NodePing
   onAdd: (button: HTMLButtonElement) => void
   onEdit: (binding: BindingDto, button: HTMLButtonElement) => void
   onDelete: (binding: BindingDto, button: HTMLButtonElement) => void
   onPicker: (binding: BindingDto, button: HTMLButtonElement) => void
   onMove: (move: Move) => void
+  groupFilter: string | null
+  onGroupFilter: (group: string | null) => void
+  selectedGroupButton: Ref<HTMLButtonElement>
+  onRename: (from: string, button: HTMLButtonElement) => void
 }
 
 export function PortHeading({ onAdd, disabled, reason }: { onAdd: (button: HTMLButtonElement) => void; disabled: boolean; reason?: string }) {
   return <section className="page-heading"><div><div className="eyebrow">PORT ALLOCATION</div><h1>每个端口，都有明确的去向<span className="title-dot">.</span></h1><p>管理端口、固定节点与顺序；独立运行状态和控制位于设置。</p></div><button className="button primary" title={reason} disabled={disabled} onClick={event => onAdd(event.currentTarget)}><Plus size={16} aria-hidden="true" />添加端口</button></section>
 }
 
-export function Ports({ state, runtime, synthetic, busy, busyReason, ping, onAdd, onEdit, onDelete, onPicker, onMove }: PortsProps) {
+export function Ports({ state, runtime, synthetic, busy, busyReason, applyPending, ping, onAdd, onEdit, onDelete, onPicker, onMove, groupFilter, onGroupFilter, selectedGroupButton, onRename }: PortsProps) {
   const [filter, setFilter] = useState<'all' | 'bound' | 'anomaly'>('all')
-  const [groupFilter, setGroupFilter] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const sortHint = useId()
+  const renameHint = useId()
   const drag = useRef<{ bindingId: string; revision: number; selection: string } | null>(null)
   const [dropTarget, setDropTarget] = useState<Pick<Move, 'anchorId' | 'position'> | null>(null)
   const moveFocus = useRef<HTMLButtonElement | null>(null)
@@ -54,7 +59,7 @@ export function Ports({ state, runtime, synthetic, busy, busyReason, ping, onAdd
     groupCounts.set(group, (groupCounts.get(group) ?? 0) + 1)
   }
   const selectedGroup = groupFilter !== null && groupCounts.has(groupFilter) ? groupFilter : null
-  useEffect(() => { if (selectedGroup !== groupFilter) setGroupFilter(selectedGroup) }, [groupFilter, selectedGroup])
+  useEffect(() => { if (selectedGroup !== groupFilter) onGroupFilter(selectedGroup) }, [groupFilter, onGroupFilter, selectedGroup])
   const filteredByGroup = selectedGroup === null
     ? annotated
     : annotated.filter(({ binding }) => (binding.group ?? '') === selectedGroup)
@@ -63,7 +68,7 @@ export function Ports({ state, runtime, synthetic, busy, busyReason, ping, onAdd
     && (`${binding.port} ${binding.label} ${binding.draftTarget?.nodeName ?? ''}`.toLocaleLowerCase().includes(query)
       || binding.group?.toLocaleLowerCase().includes(query) || binding.description?.toLocaleLowerCase().includes(query)))
   const selection = JSON.stringify([selectedGroup, filter, query])
-  const canSort = !busy && rows.length > 1
+  const canSort = !busy && !applyPending && rows.length > 1
   function clearDrag() { drag.current = null; setDropTarget(null) }
   function dragMove(event: DragEvent<HTMLTableRowElement>, anchorId: string): Move | null {
     const source = drag.current
@@ -93,8 +98,25 @@ export function Ports({ state, runtime, synthetic, busy, busyReason, ping, onAdd
   return <>
     <section className="allocation-panel" aria-label="端口分配列表">
       <div className="port-groups" role="group" aria-label="端口分组">
-        {groupButtons.map(group => <button key={group.value === null ? 'all' : `group:${group.value}`} type="button" className="port-group-button" aria-pressed={selectedGroup === group.value} aria-label={`${group.name}，${group.count} 个端口`} title={group.name} onClick={() => setGroupFilter(group.value)}><span>{group.name}</span><small>{group.count}</small></button>)}
+        {groupButtons.map(group => {
+          const name = group.value
+          const rename = name ? (button: HTMLButtonElement) => { if (!busy) onRename(name, button) } : undefined
+          return <button key={name === null ? 'all' : `group:${name}`} type="button" className="port-group-button" aria-pressed={selectedGroup === name}
+            ref={selectedGroup === name ? selectedGroupButton : undefined}
+            aria-label={`${group.name}，${group.count} 个端口`} aria-keyshortcuts={rename ? 'F2' : undefined}
+            aria-describedby={rename ? renameHint : undefined} title={group.name} onClick={() => onGroupFilter(name)}
+            onDoubleClick={rename && (event => rename(event.currentTarget))}
+            onKeyDown={rename && (event => { if (event.key === 'F2') { event.preventDefault(); rename(event.currentTarget) } })}>
+            <span>{group.name}</span><small>{group.count}</small>
+          </button>
+        })}
       </div>
+      {groupButtons.some(group => !!group.value) && <div className="port-group-tools">
+        <span id={renameHint}>双击分组或按 F2 重命名。</span>
+        {selectedGroup && <button type="button" className="button subtle" disabled={busy} onClick={event => onRename(selectedGroup, event.currentTarget)}>
+          <Pencil size={14} aria-hidden="true" />重命名分组
+        </button>}
+      </div>}
       <div className="table-toolbar"><div className="table-tabs secondary-tabs" role="group" aria-label="状态筛选">
         <button aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>全部状态 <span>{filteredByGroup.length}</span></button>
         <button aria-pressed={filter === 'bound'} onClick={() => setFilter('bound')}>已绑定 <span>{filteredByGroup.filter(row => row.binding.nodeId).length}</span></button>
@@ -142,7 +164,7 @@ export function Ports({ state, runtime, synthetic, busy, busyReason, ping, onAdd
           </tr>
         })}
       </tbody></table></div>
-      {!rows.length && <div className="state-card compact"><Network size={30} aria-hidden="true" /><h2>{annotated.length ? '没有匹配的端口' : '从第一个稳定端口开始'}</h2><p>{annotated.length ? '调整筛选或搜索词，草稿仍然保留。' : '手动指定一个端口，再选择它的节点。空端口不会创建监听器。'}</p><button className="button subtle" disabled={!annotated.length && busy} onClick={event => { if (annotated.length) { setFilter('all'); setGroupFilter(null); setSearch('') } else onAdd(event.currentTarget) }}>{annotated.length ? '清除筛选' : '添加第一个端口'}</button></div>}
+      {!rows.length && <div className="state-card compact"><Network size={30} aria-hidden="true" /><h2>{annotated.length ? '没有匹配的端口' : '从第一个稳定端口开始'}</h2><p>{annotated.length ? '调整筛选或搜索词，草稿仍然保留。' : '手动指定一个端口，再选择它的节点。空端口不会创建监听器。'}</p><button className="button subtle" disabled={!annotated.length && busy} onClick={event => { if (annotated.length) { setFilter('all'); onGroupFilter(null); setSearch('') } else onAdd(event.currentTarget) }}>{annotated.length ? '清除筛选' : '添加第一个端口'}</button></div>}
       <div className="table-footnote"><span><span className="mini-square" />仅回环地址 <code>127.0.0.1</code> · mixed · UDP 关闭</span><span>工作空间 r{state.revision}</span></div>
     </section>
     {annotated.length > 0 && <p className="ping-port-note">Ping 测的是草稿目标；批量自动去重。结果不验证端口监听或配置生效。</p>}

@@ -1,6 +1,14 @@
 import { Activity, Loader2, RotateCw } from 'lucide-react'
 import { useId } from 'react'
-import { pingRowLabel, type NodePing } from './node-ping'
+import { pingRowLabel, pingTotalLabel, type NodePing, type PingRow } from './node-ping'
+
+export function PingValue({ id, result, className }: { id?: string; result?: PingRow; className?: string }) {
+  const total = result && pingTotalLabel(result)
+  return <span id={id} className={className ? `ping-value ${className}` : 'ping-value'} data-status={result?.status}>
+    {result ? pingRowLabel(result) : '—'}
+    {total && <> <small className="ping-total">{total}</small></>}
+  </span>
+}
 
 export function PingControl({ ping, nodeId, target, kind }: { ping: NodePing; nodeId: string | null; target: string; kind: 'port' | 'node' }) {
   const resultId = useId()
@@ -15,13 +23,13 @@ export function PingControl({ ping, nodeId, target, kind }: { ping: NodePing; no
       onClick={() => { if (!disabled && !ping.pending && nodeId) ping.start([nodeId], kind) }}>
       <Icon aria-hidden="true" size={13} className={measuring ? 'spin' : undefined} />{retest ? '重测' : 'Ping'}
     </button>
-    {result && <span id={resultId} className="ping-value" data-status={result.status}>{pingRowLabel(result)}</span>}
+    {result && <PingValue id={resultId} result={result} />}
   </div>
 }
 
 export function BatchPing({ ping, ids, searching = false, inCatalog = false }: { ping: NodePing; ids: string[]; searching?: boolean; inCatalog?: boolean }) {
   const blocked = searching ? '请等待筛选完成' : !ids.length ? '当前筛选没有候选节点' : ping.blockReason
-  return <button type="button" className="button subtle" title={blocked ?? '测量筛选中的所有候选节点（含未显示的行）'}
+  return <button type="button" className="button subtle" title={blocked ?? '测量筛选中的候选节点；复用 30 分钟内有效的成功结果'}
     disabled={!!blocked && !ping.pending} aria-disabled={ping.pending || undefined}
     onClick={() => { if (!blocked && !ping.pending) ping.start(ids, inCatalog ? 'catalogBatch' : 'batch') }}><Activity aria-hidden="true" size={14} />批量 Ping</button>
 }

@@ -2,11 +2,16 @@ import type { IpcMainInvokeEvent } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
 import { createCommittedRepository, createManagerApi } from '../../../src/main/bindings/manager-api.js'
 import { dispatchManagerIpc } from '../../../src/main/ipc.js'
+import type { ApplyBindingChanges } from '../../../src/main/standalone/controller.js'
+import { validatePingTarget } from '../../../src/main/standalone/ping-target.js'
 import type { SubscriptionLoader } from '../../../src/main/subscriptions/import.js'
 import { safeError } from '../../../src/shared/contracts.js'
 import { IPC_CHANNELS, type ManagerMethod } from '../../../src/shared/ipc-channels.js'
+import { DEFAULT_PING_URL, PING_PRESETS } from '../../../src/shared/ping-target.js'
 import { createInitialAppState } from '../../../src/shared/state.js'
 import { credentials, fakeStandalone, harness, id, payload, seed, server, url, value } from './fixture.js'
+
+vi.mock('../../../src/main/standalone/ping-target.js', () => ({ validatePingTarget: vi.fn() }))
 
 const denied = (code: string) => ({ ok: false, error: { code } })
 const documentUrl = 'file:///synthetic/out/renderer/index.html'
@@ -15,10 +20,10 @@ function event(top = true, frameUrl = documentUrl) {
   return { sender: { mainFrame }, senderFrame: top ? mainFrame : { url: frameUrl } } as unknown as IpcMainInvokeEvent
 }
 
-async function setup(initial = seed()) {
+async function setup(initial = seed(), applyBindingChanges?: ApplyBindingChanges) {
   const h = await harness(initial)
   const loader = vi.fn<SubscriptionLoader>().mockResolvedValue({ ok: true, value: payload })
-  const standalone = fakeStandalone()
+  const standalone = { ...fakeStandalone(), applyBindingChanges }
   const repository = createCommittedRepository(h.backing, h.snapshot)
   const app = createManagerApi({ repository, loadSubscription: loader, standalone })
   await app.boot()
@@ -165,6 +170,70 @@ describe('independent Manager API seam', () => {
     expect((await h.open()).snapshot.portBindings.map(({ id }) => id)).toEqual([id(11), id(9), id(10)])
     expect(h.files.writeAtomic).toHaveBeenCalledTimes(2)
     expect(h.standalone.manageStandalone).not.toHaveBeenCalled()
+  })
+
+  it('renames an entire real group through IPC in a single write without applying the listener plan', async () => {
+    const initial = seed()
+    initial.portBindings = [
+      { id: id(9), nodeId: id(2), port: 21001, label: '甲', group: '全部' },
+      { id: id(10), nodeId: null, port: 21002, label: '乙', group: '其他' },
+      { id: id(11), nodeId: id(3), port: 21003, label: '丙', group: '全部' },
+    ]
+    const apply = vi.fn<ApplyBindingChanges>().mockResolvedValue({ outcome: 'applied', issue: null })
+    const h = await setup(initial, apply)
+    try {
+      const request = { expectedRevision: 0, from: '全部', to: '新组' }
+      expect(await h.invoke('renameBindingGroup', request, event(false))).toMatchObject(denied('INVALID_REQUEST'))
+      expect(await h.invoke('renameBindingGroup', { ...request, to: '其他' })).toMatchObject(denied('GROUP_DUPLICATE'))
+      expect(value(await h.api.renameBindingGroup({ ...request, to: request.from })).revision).toBe(0)
+      expect(await h.invoke('renameBindingGroup', request)).toMatchObject({
+        ok: true,
+        value: { revision: 1, portBindings: [{ id: id(9), group: '新组' }, { id: id(10), group: '其他' }, { id: id(11), group: '新组' }] },
+      })
+      expect((await h.open()).snapshot.portBindings).toEqual(initial.portBindings.map(binding => (
+        binding.group === request.from ? { ...binding, group: request.to } : binding
+      )))
+      expect(h.files.writeAtomic).toHaveBeenCalledTimes(2)
+      expect(apply).not.toHaveBeenCalled()
+    } finally { await h.shutdown() }
+  })
+
+  it('validates custom Ping targets before persisting, changes identity with the URL and restores the default', async () => {
+    const h = await setup()
+    const validateTarget = vi.mocked(validatePingTarget)
+    const request = { expectedRevision: 0, url: 'https://example.com/synthetic-ping' }
+    try {
+      expect(await h.invoke('setPingUrl', { ...request, url: 'https://127.0.0.1/ping' })).toMatchObject(denied('INVALID_REQUEST'))
+      expect(await h.invoke('setPingUrl', { ...request, expectedRevision: 1 })).toMatchObject(denied('REVISION_CONFLICT'))
+      expect(value(await h.api.setPingUrl({ ...request, url: DEFAULT_PING_URL })).revision).toBe(0)
+      expect(validateTarget).not.toHaveBeenCalled()
+
+      validateTarget.mockRejectedValueOnce(new Error(`synthetic DNS diagnostic for ${request.url}`))
+      const deniedTarget = await h.invoke('setPingUrl', request)
+      expect(deniedTarget).toMatchObject(denied('VALIDATION_FAILED'))
+      expect(JSON.stringify(deniedTarget)).not.toContain(request.url)
+      expect(h.files.writeAtomic).toHaveBeenCalledOnce()
+      expect(value(await h.api.getState()).pingTargetId).toBeUndefined()
+
+      validateTarget.mockResolvedValue(undefined)
+      const custom = value(await h.api.setPingUrl(request))
+      expect(custom).toMatchObject({ revision: 1, pingUrl: request.url, pingTargetId: expect.any(String) })
+      expect(validateTarget).toHaveBeenCalledTimes(2)
+      expect(validateTarget).toHaveBeenLastCalledWith(request.url, expect.any(AbortSignal))
+      expect((await h.open()).snapshot).toMatchObject({ pingUrl: request.url, pingTargetId: custom.pingTargetId })
+      expect(Buffer.from(h.persistedBytes()!).toString()).not.toContain(request.url)
+
+      const repeated = value(await h.api.setPingUrl({ ...request, expectedRevision: 1 }))
+      expect(repeated).toEqual(custom)
+      expect(validateTarget).toHaveBeenCalledTimes(3)
+      const preset = value(await h.api.setPingUrl({ expectedRevision: 1, url: PING_PRESETS[1].url }))
+      const restored = value(await h.api.setPingUrl({ expectedRevision: 2, url: DEFAULT_PING_URL }))
+      expect(restored).toMatchObject({ revision: 3, pingUrl: DEFAULT_PING_URL, pingTargetId: expect.any(String) })
+      expect(new Set([custom.pingTargetId, preset.pingTargetId, restored.pingTargetId]).size).toBe(3)
+      expect((await h.open()).snapshot).toMatchObject({ pingUrl: DEFAULT_PING_URL, pingTargetId: restored.pingTargetId })
+      expect(validateTarget).toHaveBeenCalledTimes(3)
+      expect(h.files.writeAtomic).toHaveBeenCalledTimes(4)
+    } finally { await h.shutdown() }
   })
 
   it('protects an occupied source and an already bound draft, and permits rebind or explicit removal', async () => {

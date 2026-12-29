@@ -81,6 +81,31 @@ describe('independent binding drafts', () => {
     expect(files.writeAtomic).toHaveBeenCalledTimes(4)
   })
 
+  it('renames all exact group matches in a single write and preserves nonmembers and their order', async () => {
+    const initial = seed()
+    initial.portBindings = [
+      { id: id(9), port: 71, label: 'first', description: 'purpose', group: '全部', nodeId: id(2) },
+      { id: id(10), port: 72, label: 'other', group: '已有', nodeId: null },
+      { id: id(11), port: 73, label: 'second', group: '全部', nodeId: null },
+      { id: id(12), port: 74, label: 'ungrouped', nodeId: null },
+    ]
+    const { repository, reopen, files } = await memoryRepository(initial)
+    const service = new BindingService(repository)
+    const rename = { expectedRevision: 0, from: '全部', to: '工作' }
+    expect(await service.renameBindingGroup({ ...rename, to: '已有' })).toMatchObject(error('GROUP_DUPLICATE'))
+    expect(await service.renameBindingGroup({ ...rename, from: ' ' })).toMatchObject(error('INVALID_REQUEST'))
+    expect(await service.renameBindingGroup({ ...rename, from: '缺失' })).toMatchObject(error('NOT_FOUND'))
+    expect(await service.renameBindingGroup({ ...rename, expectedRevision: 1 })).toMatchObject(error('REVISION_CONFLICT'))
+    expect(value(await service.renameBindingGroup({ ...rename, to: ' 全部 ' }))).toStrictEqual(initial)
+    expect(files.writeAtomic).toHaveBeenCalledTimes(1)
+
+    const renamed = value(await service.renameBindingGroup(rename))
+    expect(renamed).toStrictEqual({ ...initial, revision: 1, portBindings: initial.portBindings.map((row) =>
+      row.group === rename.from ? { ...row, group: rename.to } : row) })
+    expect(await reopen().read()).toStrictEqual(renamed)
+    expect(files.writeAtomic).toHaveBeenCalledTimes(2)
+  })
+
   it('persists groups shared by ports, trims edges, retains omitted groups, and clears without no-op revisions', async () => {
     const { repository, reopen, files } = await memoryRepository(seed())
     const service = new BindingService(repository)

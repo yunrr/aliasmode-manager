@@ -5,9 +5,9 @@ import { Check, ChevronRight, Search, X } from 'lucide-react'
 import type { BindingDto, NodeDto, SourceDto } from '../shared/contracts'
 import { useNodeSearch } from './model'
 import { NodeCondition, NodeIdentity, SourceFilters } from './Nodes'
-import { BatchPing, PingControl } from './NodePing'
+import { BatchPing, PingControl, PingValue } from './NodePing'
 import { NodeSortHeader } from './NodeSortHeader'
-import { pingRowLabel, type NodePing } from './node-ping'
+import type { NodePing } from './node-ping'
 import { nodeProtocolLabel, useNodeSort } from './node-sort'
 
 interface NodePickerProps {
@@ -17,6 +17,7 @@ interface NodePickerProps {
   synthetic: boolean
   busy: boolean
   blocked: boolean
+  applyReason?: string | null
   ping: NodePing
   error: string | null
   onSelect: (nodeId: string) => void
@@ -30,7 +31,7 @@ export function NodePicker(props: NodePickerProps) {
   </Dialog.Root>
 }
 
-function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, ping, error, onSelect, onClose, onRestoreFocus }: NodePickerProps & { binding: BindingDto }) {
+function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, applyReason, ping, error, onSelect, onClose, onRestoreFocus }: NodePickerProps & { binding: BindingDto }) {
   const { all, filtered, query, searching, sourceId, setQuery, setSource } = useNodeSearch(nodes, sources)
   const [selectedId, setSelectedId] = useState<string | null>(binding.nodeId)
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -113,7 +114,7 @@ function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, ping
                   <div className="node-identity"><span className={`selection-dot ${selectedId === node.id ? 'checked' : ''}`}>{selectedId === node.id && <Check size={11} />}</span><NodeIdentity node={node} /></div>
                   <span className="protocol">{nodeProtocolLabel(node)}</span><NodeCondition node={node} />
                   <span className="bound-count mono">{node.boundPortCount > 0 ? <>{node.boundPortCount}<small>端口</small></> : '—'}</span>
-                  <span id={resultId} className="ping-value picker-ping-value" data-status={result?.status}>{result ? pingRowLabel(result) : '—'}</span>
+                  <PingValue id={resultId} result={result} className="picker-ping-value" />
                 </div>
               })}
             </div>
@@ -122,6 +123,7 @@ function PickerContent({ binding, nodes, sources, synthetic, busy, blocked, ping
           <div className="keyboard-hint"><span><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span><kbd>Enter</kbd> 确认</span><span><kbd>Esc</kbd> 关闭</span><span className="push-right">已虚拟化 · 仅渲染可见节点</span></div>
         </section>
       </div>
+      {applyReason && <div role="status" className="context-note">{applyReason}</div>}
       {error && <div role="alert" className="inline-error">{error}</div>}
       <footer className="dialog-footer"><div className="selection-summary"><span className="section-label">当前选择</span><strong>{selected?.name ?? '尚未选择节点'}</strong>{selected?.disabledReason && <small className="warning-text">{selected.disabledReason}</small>}</div>
         <button className="button subtle" onClick={onClose} disabled={busy}>取消</button><button className="button primary" disabled={!canSelect} onClick={() => { if (selected && canSelect) onSelect(selected.id) }}>{busy ? '保存草稿…' : '确认分配'}<ChevronRight size={16} /></button></footer>

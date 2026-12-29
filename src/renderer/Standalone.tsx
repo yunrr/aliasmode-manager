@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Cpu, Loader2, Monitor, RefreshCw, Square } from 'lucide-react'
 import type { ApiResult, ManagerStateDto, SafeError, StandaloneCommand, StandaloneStatus } from '../shared/contracts'
 import type { RendererAdapter } from './adapter'
@@ -97,6 +97,11 @@ export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean,
   // Tray changes do not touch the core. Other commands still withdraw listening evidence while pending.
   const display: StatusDisplay = bindingPhase !== 'idle' || (commandPending && commandPending !== 'setTray') ? { kind: 'pending' }
     : status && reported ? { kind: 'known', status, reported } : { kind: readError ? 'error' : 'loading' }
+  const afterBindingMutation = useCallback(() => {
+    generation.current++
+    setBindingPhase('refreshing')
+    setRefreshKey(key => key + 1)
+  }, [])
   return {
     status, readError, display,
     refresh() { generation.current++; setRefreshKey(key => key + 1) },
@@ -104,11 +109,7 @@ export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean,
       generation.current++
       setBindingPhase('pending')
     },
-    afterBindingMutation() {
-      generation.current++
-      setBindingPhase('refreshing')
-      setRefreshKey(key => key + 1)
-    },
+    afterBindingMutation,
     beforeCommand() { generation.current++ },
     afterCommand(status: StandaloneStatus | null, action: StandaloneCommand['action']) {
       generation.current++

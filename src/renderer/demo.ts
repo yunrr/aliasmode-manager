@@ -1,6 +1,8 @@
 import { ManagerApiSchemas, PublicBindingDescriptionSchema, safeDisplayText, safeError, SubscriptionRouteSchema } from '../shared/contracts'
-import type { ApiResult, BindingApplyDto, BindingDto, ManagerStateDto, NodeDto, NodePingResultDto, SafeError, SourceDto, StandaloneStatus, SubscriptionUpdateDto } from '../shared/contracts'
+import type { ApiResult, BindingApplyDto, BindingDto, BindingMutationDto, ManagerStateDto, NodeDto, NodePingResultDto, SafeError, SourceDto, StandaloneStatus, SubscriptionUpdateDto } from '../shared/contracts'
+import { renameBindingGroup } from '../shared/binding-group'
 import { moveBindingOrder } from '../shared/binding-order'
+import { DEFAULT_PING_URL } from '../shared/ping-target'
 import type { RendererAdapter } from './adapter'
 import { assignmentBlocker, directSubscriptionRoute, sameSubscriptionRoute, subscriptionRouteTarget } from './model'
 
@@ -94,7 +96,8 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
     standalone = { ...standalone, phase: 'running', issue: null, ports: bindings.map(binding => binding.port) }
   }
 
-  function commitBinding(listenerChanged: boolean) {
+  let deferredApply: { revision: number; result: BindingApplyDto } | undefined
+  function commitBinding(listenerChanged: boolean, deferApply?: true): ApiResult<BindingMutationDto> {
     persist()
     const saved = publicState()
     if (!listenerChanged) return success(saved)
@@ -111,7 +114,10 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       simulateStart()
       return { outcome: 'applied', issue: null }
     }
-    return success({ ...saved, bindingApply: apply() })
+    const result = apply()
+    if (!deferApply) return success({ ...saved, bindingApply: result })
+    deferredApply = { revision: saved.revision, result }
+    return success({ ...saved, bindingApply: { outcome: 'pending', issue: null } })
   }
 
   return {
@@ -135,7 +141,7 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
     async saveBinding(request) {
       const parsed = ManagerApiSchemas.saveBinding.request.safeParse(request)
       if (!parsed.success) return failure('', 'INVALID_REQUEST')
-      const { expectedRevision, binding } = parsed.data
+      const { expectedRevision, binding, deferApply } = parsed.data
       if (state.revision !== expectedRevision) return conflict()
       const index = state.portBindings.findIndex(item => item.id === binding.id)
       const current = state.portBindings[index]
@@ -155,23 +161,47 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
       }
       if (current) state.portBindings[index] = next
       else state.portBindings.push(next)
-      return commitBinding(listenerChanged)
+      return commitBinding(listenerChanged, deferApply)
     },
-    async selectNode({ expectedRevision, bindingId, nodeId }) {
+    async selectNode({ expectedRevision, bindingId, nodeId, deferApply }) {
       if (state.revision !== expectedRevision) return conflict()
       const binding = state.portBindings.find(item => item.id === bindingId)
       const node = state.nodes.find(item => item.id === nodeId)
       if (!binding || !node || assignmentBlocker(node)) return failure('请选择可分配的节点。')
       if (binding.nodeId === node.id) return success(publicState())
       binding.nodeId = node.id
-      return commitBinding(true)
+      return commitBinding(true, deferApply)
     },
-    async deleteBinding({ expectedRevision, bindingId }) {
+    async deleteBinding({ expectedRevision, bindingId, deferApply }) {
       if (state.revision !== expectedRevision) return conflict()
       const binding = state.portBindings.find(binding => binding.id === bindingId)
       if (!binding) return failure('找不到草稿端口。', 'NOT_FOUND')
       state.portBindings = state.portBindings.filter(binding => binding.id !== bindingId)
-      return commitBinding(binding.nodeId !== null)
+      return commitBinding(binding.nodeId !== null, deferApply)
+    },
+    async waitBindingApply({ expectedRevision }) {
+      if (state.revision !== expectedRevision) return conflict()
+      if (deferredApply?.revision !== expectedRevision) return failure('', 'NOT_FOUND')
+      return success(deferredApply.result)
+    },
+    async renameBindingGroup(request) {
+      const parsed = ManagerApiSchemas.renameBindingGroup.request.safeParse(request)
+      if (!parsed.success) return failure('', 'INVALID_REQUEST')
+      const { expectedRevision, from, to } = parsed.data
+      if (state.revision !== expectedRevision) return conflict()
+      const result = renameBindingGroup(state.portBindings, from, to)
+      if (result === 'NOT_FOUND' || result === 'GROUP_DUPLICATE') return failure('', result)
+      return result === 'renamed' ? commit() : success(publicState())
+    },
+    async setPingUrl(request) {
+      const parsed = ManagerApiSchemas.setPingUrl.request.safeParse(request)
+      if (!parsed.success) return failure('', 'INVALID_REQUEST')
+      const { expectedRevision, url } = parsed.data
+      if (state.revision !== expectedRevision) return conflict()
+      if ((state.pingUrl ?? DEFAULT_PING_URL) === url) return success(publicState())
+      state.pingUrl = url
+      state.pingTargetId = uuid(nextId++)
+      return commit()
     },
     async moveBinding(request) {
       const parsed = ManagerApiSchemas.moveBinding.request.safeParse(request)
@@ -257,7 +287,7 @@ export function createDemoAdapter(scenario: DemoScenario = 'normal'): RendererAd
         if (!node) return { nodeId, status: 'unavailable', delayMs: null }
         if (assignmentBlocker(node)) return { nodeId, status: 'unverified', delayMs: null }
         const seed = Number(nodeId.slice(-6))
-        return seed % 11 === 0 ? { nodeId, status: 'timeout', delayMs: null } : { nodeId, status: 'ok', delayMs: 30 + seed % 160 }
+        return seed % 11 === 0 ? { nodeId, status: 'timeout', delayMs: null } : { nodeId, status: 'ok', delayMs: 30 + seed % 160, totalMs: 60 + seed % 160 }
       })
       if (onResult) {
         // Show progress in a few waves without making large demo catalogs take minutes.

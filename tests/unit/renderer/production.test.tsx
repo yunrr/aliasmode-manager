@@ -186,7 +186,7 @@ describe('desktop entry and independent subscriptions', () => {
     expect(labelField()).toHaveValue(masked)
     expect(descriptionField()).toHaveValue(maskedDescription)
     await save()
-    expect(saveBinding.mock.calls[0]?.[0]).toStrictEqual({ expectedRevision: 12, binding: { ...identity, port: 10808 } })
+    expect(saveBinding.mock.calls[0]?.[0]).toStrictEqual({ expectedRevision: 12, deferApply: true, binding: { ...identity, port: 10808 } })
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
 
     await user.click(nav('编辑端口 10808'))
@@ -194,7 +194,7 @@ describe('desktop entry and independent subscriptions', () => {
     fireEvent.change(labelField(), { target: { value: ` ${masked} ` } })
     fireEvent.change(descriptionField(), { target: { value: ` ${maskedDescription} ` } })
     await save()
-    expect(saveBinding.mock.calls[1]?.[0]).toStrictEqual({ expectedRevision: 12, binding: { ...identity, port: 11808 } })
+    expect(saveBinding.mock.calls[1]?.[0]).toStrictEqual({ expectedRevision: 12, deferApply: true, binding: { ...identity, port: 11808 } })
 
     await user.click(await screen.findByRole('button', { name: '编辑端口 11808' }))
     expect(labelField()).toHaveValue(masked)
@@ -206,7 +206,7 @@ describe('desktop entry and independent subscriptions', () => {
     expect(saveBinding).toHaveBeenCalledTimes(2)
     fireEvent.change(descriptionField(), { target: { value: ` ${description} ` } })
     await save()
-    expect(saveBinding).toHaveBeenNthCalledWith(3, { expectedRevision: 13, binding: { ...identity, port: 11808, label: retag, description } })
+    expect(saveBinding).toHaveBeenNthCalledWith(3, { expectedRevision: 13, deferApply: true, binding: { ...identity, port: 11808, label: retag, description } })
     expect(await screen.findByText(retag)).toBeVisible()
     expect(screen.getByText(description)).toBeVisible()
 
@@ -214,15 +214,106 @@ describe('desktop entry and independent subscriptions', () => {
     await user.clear(labelField())
     await user.clear(descriptionField())
     await save()
-    expect(saveBinding).toHaveBeenNthCalledWith(4, { expectedRevision: 14, binding: { ...identity, port: 11808, label: '', description: '' } })
+    expect(saveBinding).toHaveBeenNthCalledWith(4, { expectedRevision: 14, deferApply: true, binding: { ...identity, port: 11808, label: '', description: '' } })
     expect(await screen.findByText('未命名端口')).toBeVisible()
     expect(screen.queryByText(description)).not.toBeInTheDocument()
 
     await user.click(nav('添加端口'))
     fireEvent.change(dialog().getByRole('spinbutton'), { target: { value: String(draft.port) } })
     await user.click(dialog().getByRole('button', { name: '添加空端口' }))
-    expect(saveBinding).toHaveBeenNthCalledWith(5, { expectedRevision: 15, binding: draft })
+    expect(saveBinding).toHaveBeenNthCalledWith(5, { expectedRevision: 15, deferApply: true, binding: draft })
     expect(await screen.findByRole('button', { name: `编辑端口 ${draft.port}` })).toBeVisible()
+  })
+
+  it.each(['applied', 'failed'] as const)('keeps browsing and form editing available while a saved change is pending, then reports %s', async outcome => {
+    const state = createDemoState()
+    let settle!: (value: Awaited<ReturnType<ManagerApi['waitBindingApply']>>) => void
+    const completion = new Promise<Awaited<ReturnType<ManagerApi['waitBindingApply']>>>(resolve => { settle = resolve })
+    const waitBindingApply = vi.fn<ManagerApi['waitBindingApply']>().mockReturnValue(completion)
+    const saveBinding = vi.fn<ManagerApi['saveBinding']>().mockResolvedValue(resolveOk({
+      ...state, revision: 13, bindingApply: { outcome: 'pending', issue: null },
+    }))
+    const getStandalone = vi.fn(createDemoAdapter().getStandalone)
+    bridge({ saveBinding, waitBindingApply, getStandalone })
+    const user = userEvent.setup()
+    render(<RendererEntry />)
+    await user.click(await screen.findByRole('button', { name: '编辑端口 10808' }))
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    await screen.findByText(/端口 10808 已保存；正在应用/)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(waitBindingApply).toHaveBeenCalledExactlyOnceWith({ expectedRevision: 13 })
+    await user.click(nav('编辑端口 10809'))
+    expect(dialog().getByRole('textbox', { name: '端口名称' })).toBeEnabled()
+    expect(dialog().getByRole('button', { name: '保存草稿端口' })).toBeDisabled()
+    expect(dialog().getByRole('status')).toHaveTextContent('正在应用上一次保存的端口配置')
+    await user.click(dialog().getByRole('button', { name: '取消' }))
+    const reads = getStandalone.mock.calls.length
+    await act(async () => settle(resolveOk(outcome === 'applied'
+      ? { outcome, issue: null } : { outcome, issue: 'occupied' })))
+    if (outcome === 'failed') expect(await screen.findByRole('alert')).toHaveTextContent('未能应用独立端口配置')
+    else expect(await screen.findByText(/端口 10808 已保存；独立端口配置已应用/)).toBeVisible()
+    await waitFor(() => expect(getStandalone.mock.calls.length).toBeGreaterThan(reads))
+    await user.click(nav('编辑端口 10809'))
+    expect(dialog().getByRole('button', { name: '保存草稿端口' })).toBeEnabled()
+    expect(saveBinding).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['failed', 'missing', 'different revision'] as const)('reopens a saved pending apply and handles %s without replaying a receipt', async outcome => {
+    let state = createDemoState()
+    const revision = state.revision + 1
+    type ApplyResult = Awaited<ReturnType<ManagerApi['waitBindingApply']>>
+    let settle!: (value: ApplyResult) => void
+    const completion = new Promise<ApplyResult>(resolve => { settle = resolve })
+    const waitBindingApply = vi.fn<ManagerApi['waitBindingApply']>().mockReturnValue(completion)
+    const getStandalone = vi.fn(createDemoAdapter().getStandalone)
+    bridge({
+      getState: async () => resolveOk(state),
+      getStandalone,
+      saveBinding: async () => {
+        state = { ...state, revision }
+        return resolveOk({ ...state, bindingApply: { outcome: 'pending', issue: null } })
+      },
+      waitBindingApply,
+    })
+    const user = userEvent.setup()
+    const firstWindow = render(<RendererEntry />)
+    await user.click(await screen.findByRole('button', { name: '编辑端口 10808' }))
+    await user.click(dialog().getByRole('button', { name: '保存草稿端口' }))
+    await screen.findByText(/端口 10808 已保存；正在应用/)
+    expect(waitBindingApply).toHaveBeenCalledExactlyOnceWith({ expectedRevision: revision })
+    firstWindow.unmount()
+    expect(Object.values(localStorage)).toEqual([String(revision)])
+
+    if (outcome === 'different revision') state = { ...state, revision: revision + 1 }
+    const reopened = render(<RendererEntry />)
+    if (outcome === 'different revision') {
+      await screen.findByRole('button', { name: '编辑端口 10809' })
+      expect(waitBindingApply).toHaveBeenCalledTimes(1)
+    } else {
+      await screen.findByText(/端口配置已保存；正在应用/)
+      expect(waitBindingApply).toHaveBeenNthCalledWith(2, { expectedRevision: revision })
+      await user.click(nav('编辑端口 10809'))
+      expect(dialog().getByRole('button', { name: '保存草稿端口' })).toBeDisabled()
+      await user.click(dialog().getByRole('button', { name: '取消' }))
+    }
+    const reads = getStandalone.mock.calls.length
+    await act(async () => settle(outcome === 'missing'
+      ? { ok: false, error: safeError('NOT_FOUND', 'standalone', '') }
+      : resolveOk({ outcome: 'failed', issue: 'occupied' })))
+    if (outcome === 'failed') {
+      expect(await screen.findByRole('alert')).toHaveTextContent('至少一个本地端口不可用')
+      await waitFor(() => expect(getStandalone.mock.calls.length).toBeGreaterThan(reads))
+    } else expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(localStorage.length).toBe(0)
+    await user.click(nav('编辑端口 10809'))
+    expect(dialog().getByRole('button', { name: '保存草稿端口' })).toBeEnabled()
+    reopened.unmount()
+
+    const requests = waitBindingApply.mock.calls.length
+    render(<RendererEntry />)
+    await screen.findByRole('button', { name: '编辑端口 10809' })
+    expect(waitBindingApply).toHaveBeenCalledTimes(requests)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('updates a single source or all on request, preserving failed counts/timestamps and showing per-source outcomes', async () => {
