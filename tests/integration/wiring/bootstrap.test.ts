@@ -25,7 +25,7 @@ const mock = vi.hoisted(() => ({
   handle: vi.fn(), removeHandler: vi.fn(), setWindowOpenHandler: vi.fn(), onWebContents: vi.fn(), webPreferences: vi.fn(), windowIcon: vi.fn(),
   handlers: new Map<string, Invoke>(), events: new Map<string, (event?: { preventDefault(): void }) => void>(), windows: [] as FakeWindow[],
   host: vi.fn(), inspect: vi.fn(), launch: vi.fn(), probe: vi.fn<PingProbe>(), trayIcon: vi.fn(), menu: vi.fn(),
-  trayDestroyed: vi.fn(), imageEmpty: vi.fn(() => false), exited: vi.fn(),
+  setApplicationMenu: vi.fn(), trayDestroyed: vi.fn(), imageEmpty: vi.fn(() => false), exited: vi.fn(),
 }))
 
 vi.mock('electron', async () => {
@@ -79,7 +79,7 @@ vi.mock('electron', async () => {
       destroy() { this.destroyed = true; mock.trayDestroyed() }
     },
     nativeImage: { createFromPath: (path: string) => { mock.trayIcon(path); return { isEmpty: mock.imageEmpty } } },
-    Menu: { buildFromTemplate: mock.menu },
+    Menu: { buildFromTemplate: mock.menu, setApplicationMenu: mock.setApplicationMenu },
     dialog: { showOpenDialog: mock.showOpenDialog, showMessageBox: mock.showMessageBox, showErrorBox: mock.showErrorBox },
     ipcMain: {
       handle(channel: string, fn: Invoke) {
@@ -171,6 +171,8 @@ it('boots the real main entry with only the new business store and unchanged pre
   await import('../../../src/main/index.js')
   await vi.waitFor(() => expect(mock.loadFile).toHaveBeenCalledWith(rendererPath))
   expect(mock.lock).toHaveBeenCalledTimes(1)
+  expect(mock.setApplicationMenu).toHaveBeenCalledExactlyOnceWith(null)
+  expect(mock.setApplicationMenu).toHaveBeenCalledBefore(mock.windowIcon)
   expect(mock.stores.mock.calls).toEqual([[join(appPath, 'subscriptions-v2.bin')], [join(appPath, 'standalone-v1.bin')]])
   expect(mock.readState).toHaveBeenCalledTimes(1)
   expect(mock.saveState).not.toHaveBeenCalled()
@@ -345,6 +347,7 @@ it('destroys the opted-in renderer and binds native consent only to its originat
   mock.events.get('second-instance')?.()
   mock.events.get('activate')?.()
   expect(mock.windows).toHaveLength(2)
+  expect(mock.setApplicationMenu).toHaveBeenCalledExactlyOnceWith(null)
   expect(mock.stores).toHaveBeenCalledTimes(2)
   expect(mock.readState).toHaveBeenCalledTimes(1)
   expect(mock.prefsRead).toHaveBeenCalledTimes(1)
@@ -468,6 +471,8 @@ it('does not create desktop storage, IPC or a host for an explicit synthetic dev
   vi.stubEnv('ELECTRON_RENDERER_URL', syntheticUrl)
   await import('../../../src/main/index.js')
   await vi.waitFor(() => expect(mock.loadUrl).toHaveBeenCalledWith(syntheticUrl))
+  expect(mock.setApplicationMenu).toHaveBeenCalledExactlyOnceWith(null)
+  expect(mock.setApplicationMenu).toHaveBeenCalledBefore(mock.windowIcon)
   expect(mock.stores).not.toHaveBeenCalled()
   expect(mock.handle).not.toHaveBeenCalled()
   expect(mock.host).not.toHaveBeenCalled()

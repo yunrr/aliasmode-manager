@@ -47,6 +47,7 @@ async function withWindowDialog<T>(cancelled: T, run: (origin: DialogOrigin) => 
 }
 
 async function initializeDesktop(setTray: (enabled: boolean) => boolean, onTrayRestoreSettled: () => void): Promise<DesktopApplication> {
+  Menu.setApplicationMenu(null)
   const desktopPath = app.getAppPath()
   const rendererPath = join(desktopPath, 'out/renderer/index.html')
   const developmentUrl = app.isPackaged ? undefined : process.env.ELECTRON_RENDERER_URL
