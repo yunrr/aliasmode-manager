@@ -1,0 +1,52 @@
+name: Rust Windows Candidate Checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Windows x64 candidate
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      CARGO_TARGET_DIR: ${{ github.workspace }}\.runtime\rust-full\target
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Install locked dependencies and Rust toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          pnpm install --frozen-lockfile
+
+      - name: Verify synthetic cases
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm typecheck
+          pnpm exec vitest run --project renderer tests/unit/renderer/tauri.test.tsx
+          node --test tests/rust/candidate/package.test.mjs
+          New-Item -ItemType Directory -Force -Path .runtime/rust-full | Out-Null
+          cargo test --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/manager/Cargo.toml --no-default-features
+
+      - name: Build and verify Windows executables
+        run: node scripts/rust/package.mjs

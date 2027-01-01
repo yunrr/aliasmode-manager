@@ -1,0 +1,24 @@
+{
+  "identifier": "manager-local",
+  "description": "Manager commands for the bundled desktop window",
+  "webviews": ["manager-*"],
+  "local": true,
+  "platforms": ["windows"],
+  "permissions": [
+    "allow-get-state",
+    "allow-get-standalone",
+    "allow-manage-standalone",
+    "allow-save-binding",
+    "allow-select-node",
+    "allow-delete-binding",
+    "allow-wait-binding-apply",
+    "allow-rename-binding-group",
+    "allow-set-ping-url",
+    "allow-move-binding",
+    "allow-ping-nodes",
+    "allow-save-subscription",
+    "allow-delete-subscription",
+    "allow-update-subscriptions",
+    "allow-set-subscription-route"
+  ]
+}
