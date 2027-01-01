@@ -1,13 +1,17 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "import-legacy"]
 mod migration {
+    mod cleanup;
+
     use aliasmode_manager::model::{validate_preferences, validate_state, Preferences, State};
     use aliasmode_manager::store::Store;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use cleanup::{Cleanup, Confirmation, LegacyRecord, MigrationError};
     use serde::{de::DeserializeOwned, Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -50,7 +54,7 @@ mod migration {
     const HELPER: &[u8] = include_bytes!("../../../../scripts/rust/migration/legacy-helper.cjs");
     const TIMEOUT: Duration = Duration::from_secs(120);
 
-    type Result<T> = std::result::Result<T, &'static str>;
+    type Result<T, E = &'static str> = std::result::Result<T, E>;
     type Pair = (Option<State>, Option<Preferences>);
 
     fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -114,7 +118,10 @@ mod migration {
         Ok(name)
     }
 
-    fn normalized(file: &File, directory: bool) -> io::Result<PathBuf> {
+    fn checked_info(
+        file: &File,
+        directory: bool,
+    ) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
         let mut info = Default::default();
         // SAFETY: info is writable and file keeps the borrowed handle valid.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -126,6 +133,11 @@ mod migration {
         {
             return Err(unsafe_path());
         }
+        Ok(info)
+    }
+
+    fn normalized(file: &File, directory: bool) -> io::Result<PathBuf> {
+        checked_info(file, directory)?;
         let mut buffer = vec![0; 32_768];
         // SAFETY: The buffer and handle remain valid for the call.
         let size = unsafe {
@@ -157,9 +169,14 @@ mod migration {
     }
 
     fn pinned_file(path: &Path) -> io::Result<File> {
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
+        pin_record(
+            path,
+            OpenOptions::new().read(true).share_mode(FILE_SHARE_READ),
+        )
+    }
+
+    fn pin_record(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+        let file = options
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         if normalized(&file, false)? != path {
@@ -248,7 +265,7 @@ mod migration {
         serde_json::to_writer(file, &key).map_err(|_| "WORKSPACE_FAILED")
     }
 
-    fn stage_ciphertext(mut source: &File, dest: &Path, limit: u64) -> Result<()> {
+    fn stage_ciphertext(source: &File, dest: &Path, limit: u64) -> Result<[u8; 32]> {
         let size = source.metadata().map_err(|_| "LEGACY_READ_FAILED")?.len();
         if size == 0 || size > limit {
             return Err("LEGACY_READ_FAILED");
@@ -258,8 +275,22 @@ mod migration {
             .create_new(true)
             .open(dest)
             .map_err(|_| "WORKSPACE_FAILED")?;
-        (io::copy(&mut source, &mut file).map_err(|_| "WORKSPACE_FAILED")? == size)
-            .then_some(())
+        let mut source = BufReader::with_capacity(64 * 1024, source.take(size + 1));
+        let mut digest = Sha256::new();
+        let mut copied = 0;
+        loop {
+            let chunk = source.fill_buf().map_err(|_| "LEGACY_READ_FAILED")?;
+            if chunk.is_empty() {
+                break;
+            }
+            file.write_all(chunk).map_err(|_| "WORKSPACE_FAILED")?;
+            digest.update(chunk);
+            let len = chunk.len();
+            copied += len as u64;
+            source.consume(len);
+        }
+        (copied == size)
+            .then(|| digest.finalize().into())
             .ok_or("LEGACY_READ_FAILED")
     }
 
@@ -588,19 +619,55 @@ mod migration {
         }
     }
 
-    fn migrate(roaming: &Path, local: &Path, distribution: &Path) -> Result<()> {
+    fn pair_digest(state: &State, prefs: &Preferences) -> Result<[u8; 32]> {
+        // These types serialize in a stable order, including their serde_json object maps.
+        // Stream the full pair so the caller can move it to Store without cloning the state.
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, &(state, prefs))
+            .map_err(|_| "DESTINATION_VERIFY_FAILED")?;
+        Ok(digest.finalize().into())
+    }
+
+    fn verify_pair(store: &Store, expected: [u8; 32]) -> Result<()> {
+        let (state, prefs) = store.read().map_err(|_| "DESTINATION_VERIFY_FAILED")?;
+        (pair_digest(&state, &prefs)? == expected)
+            .then_some(())
+            .ok_or("DESTINATION_VERIFY_FAILED")
+    }
+
+    fn with_verified_destination<T>(
+        destination: &Path,
+        store: &Store,
+        expected: [u8; 32],
+        finish: impl FnOnce(&Path) -> Result<T, MigrationError>,
+    ) -> Result<T, MigrationError> {
+        let failure = "DESTINATION_VERIFY_FAILED";
+        let current =
+            Directory::open(&destination.join("store").join("current")).map_err(|_| failure)?;
+        // Keep the directory and ciphertext handles open across the read and all cleanup checks.
+        let _pair = pinned_file(&current.path.join("pair.dpapi")).map_err(|_| failure)?;
+        verify_pair(store, expected)?;
+        finish(current.path.parent().ok_or(failure)?)
+    }
+
+    fn migrate(
+        roaming: &Path,
+        local: &Path,
+        distribution: &Path,
+        confirm: impl FnOnce([bool; 2]) -> Confirmation,
+    ) -> Result<Cleanup, MigrationError> {
         let roaming = Directory::open(roaming).map_err(|_| "LEGACY_PROFILE_INVALID")?;
         let local = Directory::open(local).map_err(|_| "DESTINATION_FAILED")?;
         let source = Directory::open(&roaming.path.join(LEGACY_NAME))
             .map_err(|_| "LEGACY_PROFILE_INVALID")?;
         // The lookup is a fixed app name, including after canonicalization.
         if source.path != roaming.path.join(LEGACY_NAME) {
-            return Err("LEGACY_PROFILE_INVALID");
+            return Err("LEGACY_PROFILE_INVALID".into());
         }
         check_idle(&source.path)?;
-        let records = [
-            optional_file(&source.path.join(RECORDS[0]))?,
-            optional_file(&source.path.join(RECORDS[1]))?,
+        let mut records = [
+            LegacyRecord::open(&source.path.join(RECORDS[0]))?,
+            LegacyRecord::open(&source.path.join(RECORDS[1]))?,
         ];
         let present = records.each_ref().map(Option::is_some);
         let key = if present.contains(&true) {
@@ -617,11 +684,18 @@ mod migration {
             let runtime = stage.path().join("electron");
             let mut pins = stage_electron(distribution, &runtime)?;
             stage_key(key, &profile.path.join(LOCAL_STATE))?;
-            for (index, file) in records.iter().enumerate() {
-                if let Some(file) = file {
+            for (index, record) in records.iter_mut().enumerate() {
+                if let Some(record) = record {
                     let path = profile.path.join(RECORDS[index]);
-                    stage_ciphertext(file, &path, LIMITS[index])?;
-                    pins.push(pinned_file(&path).map_err(|_| "WORKSPACE_FAILED")?);
+                    record.digest = stage_ciphertext(&record.file, &path, LIMITS[index])?;
+                    let pin = pinned_file(&path).map_err(|_| "WORKSPACE_FAILED")?;
+                    if cleanup::ciphertext_digest(&pin, LIMITS[index])
+                        .map_err(|_| "WORKSPACE_FAILED")?
+                        != record.digest
+                    {
+                        return Err("WORKSPACE_FAILED".into());
+                    }
+                    pins.push(pin);
                 }
             }
             let result = export(&runtime, stage.path(), present);
@@ -644,7 +718,27 @@ mod migration {
                 require_absent(&source.path.join(RECORDS[index]), "LEGACY_BUSY")?;
             }
         }
-        store.import_legacy(state, prefs).map_err(destination_error)
+        let state = state.unwrap_or_default();
+        let prefs = prefs.unwrap_or_default();
+        let expected = pair_digest(&state, &prefs)?;
+        store
+            .import_legacy(Some(state), Some(prefs))
+            .map_err(destination_error)?;
+        verify_pair(&store, expected)?;
+        if !present.contains(&true) {
+            return Ok(Cleanup::Kept);
+        }
+        let confirmation = confirm(present);
+        with_verified_destination(&destination, &store, expected, |store_root| {
+            cleanup::after_import(
+                &source,
+                store_root,
+                records,
+                confirmation,
+                || verify_pair(&store, expected),
+                cleanup::set_disposition,
+            )
+        })
     }
 
     #[cfg(test)]
@@ -724,13 +818,17 @@ mod migration {
             for data in &original {
                 assert_encrypted(data);
             }
-            let _test_mutex = SourceLock::acquire("AliasMode Migration Synthetic Only")
-                .expect("synthetic startup mutex");
-            let migrate = || super::migrate(&roaming, &local, &distribution);
+            const TEST_MUTEX: &str = "AliasMode Migration Synthetic Only";
+            let _test_mutex = SourceLock::acquire(TEST_MUTEX).expect("synthetic startup mutex");
+            let migrate = || {
+                super::migrate(&roaming, &local, &distribution, |_| {
+                    panic!("failed migration must not ask to delete legacy records")
+                })
+            };
 
             let legacy_lock = source.join("lockfile");
             fs::write(&legacy_lock, b"synthetic old instance lock").expect("stage legacy lock");
-            assert_eq!(migrate(), Err("LEGACY_BUSY"));
+            assert_eq!(migrate(), Err("LEGACY_BUSY".into()));
             fs::remove_file(&legacy_lock).expect("release synthetic old instance lock");
             assert!(
                 !destination.exists(),
@@ -740,7 +838,7 @@ mod migration {
             let alias = root.join("ciphertext-alias.bin");
             fs::hard_link(source.join(RECORDS[0]), &alias)
                 .expect("create synthetic ciphertext alias");
-            assert_eq!(migrate(), Err("LEGACY_READ_FAILED"));
+            assert_eq!(migrate(), Err("LEGACY_READ_FAILED".into()));
             fs::remove_file(alias).expect("remove synthetic alias");
 
             for (record, damaged, error) in [
@@ -754,7 +852,7 @@ mod migration {
             ] {
                 let path = source.join(RECORDS[record]);
                 fs::write(&path, &damaged).expect("damage synthetic source");
-                assert_eq!(migrate(), Err(error));
+                assert_eq!(migrate(), Err(error.into()));
                 assert!(
                     !pair_path.exists(),
                     "invalid legacy pair must never publish"
@@ -763,13 +861,19 @@ mod migration {
                 fs::write(&path, &original[record]).expect("restore synthetic source");
             }
 
-            migrate().expect("migrate valid pair");
+            let keep = || {
+                super::migrate(&roaming, &local, &distribution, |present| {
+                    assert_eq!(present, [true; 2]);
+                    Confirmation::Keep
+                })
+            };
+            assert!(matches!(keep(), Ok(Cleanup::Kept)));
             let store = Store::open(&destination).expect("reopen published destination");
             assert!(
                 digest_for(&store) == expected,
                 "typed pair differs from legacy oracle"
             );
-            assert_eq!(migrate(), Err("DESTINATION_BUSY"));
+            assert_eq!(migrate(), Err("DESTINATION_BUSY".into()));
             drop(store);
             let committed = bytes(&pair_path);
             assert_encrypted(&committed);
@@ -778,14 +882,14 @@ mod migration {
                 "migration changed the legacy profile"
             );
 
-            migrate().expect("idempotent retry");
+            assert!(matches!(keep(), Ok(Cleanup::Kept)));
             assert!(
                 bytes(&pair_path) == committed,
                 "retry rewrote the destination"
             );
             fs::write(&pair_path, b"damaged synthetic destination")
                 .expect("damage synthetic destination");
-            assert_eq!(migrate(), Err("DESTINATION_DAMAGED"));
+            assert_eq!(migrate(), Err("DESTINATION_DAMAGED".into()));
             assert!(
                 bytes(&pair_path) == b"damaged synthetic destination",
                 "damaged destination was overwritten"
@@ -807,6 +911,132 @@ mod migration {
                     .all(|entry| { entry.is_ok_and(|entry| entry.file_name() == APP_ID) }),
                 "temporary migration files were retained"
             );
+            use cleanup::RecordStatus::Present;
+            let cache = source.join("synthetic-cache.bin");
+            fs::write(&cache, b"cached ping").unwrap();
+            let unrelated = root.join("synthetic-old-app");
+            fs::write(&unrelated, b"old program placeholder").unwrap();
+
+            let alternate_path = root.join("alternate-store");
+            let alternate = Store::open(&alternate_path).unwrap();
+            alternate.import_legacy(None, None).unwrap();
+            assert_ne!(digest_for(&alternate), expected);
+            drop(alternate);
+            let mismatched = bytes(&alternate_path.join("store/current/pair.dpapi"));
+            for (payload, confirmation) in [
+                (
+                    Some(b"changed during confirmation".as_slice()),
+                    Confirmation::Delete,
+                ),
+                (None, Confirmation::Keep),
+                (Some(mismatched.as_slice()), Confirmation::Unavailable),
+            ] {
+                let result = super::migrate(&roaming, &local, &distribution, |_| {
+                    if let Some(data) = payload {
+                        fs::write(&pair_path, data).unwrap();
+                    } else {
+                        fs::remove_file(&pair_path).unwrap();
+                    }
+                    confirmation
+                });
+                match payload {
+                    Some(data) => assert_eq!(bytes(&pair_path), data),
+                    None => require_absent(&pair_path, "unexpected repair").unwrap(),
+                }
+                assert_eq!(SOURCE_FILES.map(|name| bytes(&source.join(name))), original);
+                assert_eq!(result, Err("DESTINATION_VERIFY_FAILED".into()));
+                fs::write(&pair_path, &committed).unwrap();
+            }
+
+            let reader = File::open(source.join(RECORDS[1])).unwrap();
+            assert_eq!(
+                super::migrate(&roaming, &local, &distribution, |present| {
+                    assert_eq!(present, [true; 2]);
+                    Confirmation::Delete
+                }),
+                Ok(Cleanup::Unfinished(
+                    "LEGACY_CLEANUP_ACCESS",
+                    [Some(Present), Some(Present)],
+                ))
+            );
+            drop(reader);
+            assert_eq!(SOURCE_FILES.map(|name| bytes(&source.join(name))), original);
+
+            assert_eq!(
+                super::migrate(&roaming, &local, &distribution, |present| {
+                    assert_eq!(present, [true; 2]);
+                    assert!(
+                        matches!(Store::open(&destination), Err(fault) if fault.code == "BUSY")
+                    );
+                    assert!(thread::spawn(|| matches!(
+                        SourceLock::acquire(TEST_MUTEX),
+                        Err("LEGACY_BUSY")
+                    ))
+                    .join()
+                    .unwrap());
+                    for name in RECORDS {
+                        let original = source.join(name);
+                        let renamed = source.join("attempted-rename.bin");
+                        assert!(fs::rename(&original, &renamed).is_err());
+                        assert!(OpenOptions::new().write(true).open(&original).is_err());
+                        assert!(File::open(&original).is_err());
+                        require_absent(&renamed, "unexpected replacement").unwrap();
+                    }
+                    Confirmation::Delete
+                }),
+                Ok(Cleanup::Removed)
+            );
+            for name in RECORDS {
+                require_absent(&source.join(name), "record still exists after consent").unwrap();
+            }
+            let store = Store::open(&destination).unwrap();
+            assert_eq!(digest_for(&store), expected);
+            let (_, seeded_prefs) = store.read().unwrap();
+            drop(store);
+            assert_eq!(bytes(&pair_path), committed);
+
+            fs::write(source.join(RECORDS[1]), &original[1]).unwrap();
+            assert_eq!(migrate(), Err("DESTINATION_ALREADY_USED".into()));
+            assert_eq!(bytes(&source.join(RECORDS[1])), original[1]);
+            let single_local = root.join("single-local");
+            fs::create_dir(&single_local).unwrap();
+            assert_eq!(
+                super::migrate(&roaming, &single_local, &distribution, |present| {
+                    assert_eq!(present, [false, true]);
+                    Confirmation::Delete
+                }),
+                Ok(Cleanup::Removed)
+            );
+            let single = Store::open(&single_local.join(APP_ID).join("data")).unwrap();
+            let (default_state, prefs) = single.read().unwrap();
+            assert!(default_state == State::default());
+            assert!(prefs == seeded_prefs);
+            drop(single);
+            assert_eq!(
+                verify_pair(&Store::open(&destination).unwrap(), [0; 32]),
+                Err("DESTINATION_VERIFY_FAILED")
+            );
+            for name in RECORDS {
+                require_absent(&source.join(name), "unexpected old record").unwrap();
+            }
+
+            let empty_local = root.join("empty-local");
+            fs::create_dir(&empty_local).unwrap();
+            assert_eq!(
+                super::migrate(&roaming, &empty_local, &distribution, |_| panic!(
+                    "no records"
+                )),
+                Ok(Cleanup::Kept)
+            );
+            let empty = Store::open(&empty_local.join(APP_ID).join("data")).unwrap();
+            let (state, prefs) = empty.read().unwrap();
+            assert!(state == State::default());
+            assert!(prefs == Preferences::default());
+            drop(empty);
+
+            assert_eq!(bytes(&source.join(LOCAL_STATE)), original[2]);
+            assert_eq!(bytes(&cache), b"cached ping");
+            assert_eq!(bytes(&unrelated), b"old program placeholder");
             drop(runtime_pins);
             fixture
                 .close()
@@ -820,9 +1050,6 @@ mod migration {
         use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{
             FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
         };
 
         let mut args = std::env::args_os().skip(1);
@@ -838,18 +1065,11 @@ mod migration {
         if args.next().is_some() || !distribution.is_absolute() {
             return Err("ELECTRON_DIST_INVALID");
         }
-        let prompt = wide("Import from this Windows user's AliasMode Manager profile?\n\nClose both Managers and disconnect from the network first. The original profile stays available for rollback.\n\nImport now?");
-        let title = wide("AliasMode Manager Migration");
-        // SAFETY: Both strings are terminated and the dialog has no owner window.
-        let answer = unsafe {
-            MessageBoxW(
-                null_mut(),
-                prompt.as_ptr(),
-                title.as_ptr(),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND,
-            )
-        };
-        if answer != IDYES {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_YESNO};
+        if cleanup::dialog(
+            "要导入当前 Windows 用户的旧版 AliasMode Manager 配置吗？\n\n请先退出两个版本并断开网络。若可能需要回退，请先备份旧配置。导入并核验成功后，将另行询问是否删除本次导入的旧配置。",
+            MB_YESNO | MB_DEFBUTTON2,
+        ) != IDYES {
             return Err("MIGRATION_CANCELLED");
         }
         let folder = |id: &_| -> Result<PathBuf> {
@@ -871,11 +1091,16 @@ mod migration {
             }
         };
         let _mutex = SourceLock::acquire(LEGACY_NAME)?;
-        migrate(
+        let result = migrate(
             &folder(&FOLDERID_RoamingAppData)?,
             &folder(&FOLDERID_LocalAppData)?,
             &distribution,
-        )
+            cleanup::confirm_dialog,
+        );
+        // Release the old profile startup fence before showing an informational warning.
+        drop(_mutex);
+        result.map_err(MigrationError::report)?.report();
+        Ok(())
     }
 }
 
