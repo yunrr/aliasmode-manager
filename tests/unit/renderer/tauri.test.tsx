@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TauriEntry } from '../../../src/renderer/tauri/Entry'
 import { tauriManagerApi as api } from '../../../src/renderer/tauri/adapter'
+import startupDocument from '../../../src/renderer/tauri/index.html?raw'
 import { safeError, type ManagerStateDto, type StandaloneStatus } from '../../../src/shared/contracts'
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -282,6 +283,55 @@ describe('Tauri Manager API', () => {
 })
 
 describe('Tauri production entry', () => {
+  it('declares the dark scheme and renders a branded loading status before the module runs', () => {
+    const html = new DOMParser().parseFromString(startupDocument, 'text/html')
+    const scheme = html.head.querySelector('meta[name="color-scheme"]')
+    const stylesheet = html.head.querySelector('link[rel="stylesheet"]')
+    const script = html.querySelector('script[type="module"]')
+    expect(scheme?.getAttribute('content')).toBe('dark')
+    expect(stylesheet?.getAttribute('href')).toBe('./window.css')
+    expect(script?.getAttribute('src')).toBe('./main.tsx')
+    expect(scheme!.compareDocumentPosition(stylesheet!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(stylesheet!.compareDocumentPosition(script!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(html.querySelectorAll('script:not([src]), style')).toHaveLength(0)
+    const startup = html.querySelector('#root main.tauri-startup')
+    expect(startup?.querySelector('.tauri-startup-brand')?.textContent).toBe('AliasMode')
+    expect(startup?.querySelector('img')?.getAttribute('src')).toBe('../assets/aliasmode.svg')
+    expect(startup?.querySelector('[role="status"]')?.textContent).toBe('正在载入工作空间…')
+  })
+
+  it.each([false, true])('keeps only the window controls reachable while first loading (system dark: %s)', async dark => {
+    const firstRead = deferred()
+    ipc.mockImplementation(async command => command === 'get_state' ? firstRead.promise : ok(status))
+    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    vi.mocked(window.matchMedia).mockReturnValueOnce({ ...media, matches: dark })
+    const user = userEvent.setup()
+    render(<TauriEntry />)
+
+    const startup = screen.getByRole('main')
+    expect(startup).toHaveClass('tauri-startup')
+    expect(within(startup).getByRole('region', { name: '正在载入工作空间' })).toHaveAttribute('aria-busy', 'true')
+    expect(within(startup).getByRole('status')).toHaveTextContent('正在载入工作空间…')
+    expect(within(startup).getByText('AliasMode')).toBeVisible()
+    expect(screen.queryByRole('navigation')).not.toBeInTheDocument()
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
+    const controls = within(screen.getByRole('group', { name: '窗口控制' })).getAllByRole('button')
+    expect(screen.getAllByRole('button')).toEqual(controls)
+    for (const control of controls) {
+      await user.tab()
+      expect(control).toHaveFocus()
+    }
+    const close = screen.getByRole('button', { name: '关闭窗口' })
+
+    await act(async () => firstRead.resolve(ok(state)))
+    expect(screen.getByRole('heading', { name: '从第一个稳定端口开始' })).toBeVisible()
+    expect(startup).not.toBeInTheDocument()
+    expect(close).toHaveFocus()
+    expect(document.documentElement).toHaveAttribute('data-theme', dark ? 'dark' : 'light')
+    await user.click(screen.getByRole('button', { name: dark ? '浅色' : '深色' }))
+    expect(document.documentElement).toHaveAttribute('data-theme', dark ? 'light' : 'dark')
+  })
+
   it('places the keyboard-operable startup switch directly after the close switch and saves each independently', async () => {
     const saving = deferred()
     let current = { ...status, configured: true, phase: 'running' as const, ports: [18080] }
@@ -300,7 +350,7 @@ describe('Tauri production entry', () => {
     })
     const user = userEvent.setup()
     render(<TauriEntry />)
-    await user.click(screen.getByRole('button', { name: '设置' }))
+    await user.click(await screen.findByRole('button', { name: '设置' }))
     const close = settings().getByRole('switch', { name: '关闭窗口到托盘' })
     const start = settings().getByRole('switch', { name: '启动时不显示界面' })
     await waitFor(() => expect(start).toBeEnabled())
@@ -359,7 +409,7 @@ describe('Tauri production entry', () => {
     })
     const user = userEvent.setup()
     render(<TauriEntry />)
-    await user.click(screen.getByRole('button', { name: '设置' }))
+    await user.click(await screen.findByRole('button', { name: '设置' }))
     const start = settings().getByRole('switch', { name: '启动时不显示界面' })
     const close = settings().getByRole('switch', { name: '关闭窗口到托盘' })
     expect(start).toBeDisabled()
@@ -410,7 +460,7 @@ describe('Tauri production entry', () => {
     })
     const user = userEvent.setup()
     render(<TauriEntry />)
-    await user.click(screen.getByRole('button', { name: '设置' }))
+    await user.click(await screen.findByRole('button', { name: '设置' }))
     const close = settings().getByRole('switch', { name: '关闭窗口到托盘' })
     const start = settings().getByRole('switch', { name: '启动时不显示界面' })
     await waitFor(() => expect(close).toBeEnabled())
@@ -520,13 +570,18 @@ describe('Tauri production entry', () => {
       }
     })
     render(<TauriEntry />)
-    const add = screen.getByRole('button', { name: '添加端口' })
+    const startup = screen.getByRole('main')
     expect(screen.getByRole('region', { name: '正在载入工作空间' })).toHaveAttribute('aria-busy', 'true')
-    expect(add).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '添加端口' })).not.toBeInTheDocument()
     const windowClose = screen.getByRole('button', { name: '关闭窗口' })
     expect(windowClose).toBeEnabled()
     await act(async () => firstRead.reject(new Error('private diagnostic')))
     expect(await screen.findByRole('alert')).toHaveTextContent('暂时无法载入')
+    expect(startup).not.toBeInTheDocument()
+    expect(screen.getByRole('main')).not.toHaveClass('tauri-startup')
+    expect(document.documentElement).toHaveAttribute('data-theme', 'light')
+    const add = screen.getByRole('button', { name: '添加端口' })
+    expect(add).toBeDisabled()
     expect(screen.getByRole('button', { name: '关闭窗口' })).toBe(windowClose)
     expect(screen.queryByText('private diagnostic')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '重新载入工作空间' }))

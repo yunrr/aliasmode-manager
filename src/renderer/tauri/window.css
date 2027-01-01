@@ -1,3 +1,60 @@
+:root:has(#root .tauri-startup) {
+  color-scheme: dark;
+  background: #000;
+  --surface: #000;
+  --text: #e1e5ed;
+  --secondary: #9aa4b4;
+  --amber: #e2b666;
+  --focus: #90b1ff;
+}
+
+:root:has(#root .tauri-startup) body {
+  margin: 0;
+}
+
+.tauri-startup {
+  box-sizing: border-box;
+  display: grid;
+  min-height: 100dvh;
+  place-items: center;
+  padding: 64px 16px;
+  color: #9aa4b4;
+  background: #000;
+  font: 13px/1.5 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  text-align: center;
+}
+
+.tauri-startup img {
+  display: block;
+  margin-inline: auto;
+}
+
+.tauri-startup-brand {
+  margin: 12px 0 4px;
+  color: #e1e5ed;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.tauri-startup [role="status"] {
+  margin: 0;
+}
+
+.app-shell--starting .main-shell {
+  margin-inline-start: 0;
+}
+
+.app-shell--starting .topbar.topbar--window {
+  position: absolute;
+  inset-inline: 0;
+  border-color: #16181d;
+}
+
+.app-shell--starting .demo-badge {
+  border-color: transparent;
+  background: transparent;
+}
+
 :root:has(.topbar--window) {
   --window-bar-height: 59px;
   scroll-padding-block-start: calc(var(--window-bar-height) + 6px);

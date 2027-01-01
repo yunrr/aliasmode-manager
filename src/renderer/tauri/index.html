@@ -2,11 +2,23 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="dark" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>AliasMode Manager</title>
+    <link rel="stylesheet" href="./window.css" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main class="tauri-startup">
+        <div>
+          <section aria-label="正在载入工作空间" aria-busy="true">
+            <img src="../assets/aliasmode.svg" width="52" height="52" alt="" />
+            <p class="tauri-startup-brand">AliasMode</p>
+          </section>
+          <p role="status">正在载入工作空间…</p>
+        </div>
+      </main>
+    </div>
     <script type="module" src="./main.tsx"></script>
   </body>
 </html>

@@ -189,6 +189,7 @@ fn show(app: &AppHandle) -> HostResult {
 
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title(TITLE)
+        .background_color(tauri::window::Color(0, 0, 0, 255))
         .decorations(false)
         .inner_size(f64::from(WIDTH), f64::from(HEIGHT))
         .min_inner_size(900.0, 620.0)

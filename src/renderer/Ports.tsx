@@ -28,8 +28,24 @@ interface PortsProps {
   onRename: (from: string, button: HTMLButtonElement) => void
 }
 
-export function PortHeading({ onAdd, disabled, reason }: { onAdd: (button: HTMLButtonElement) => void; disabled: boolean; reason?: string }) {
-  return <section className="page-heading"><div><div className="eyebrow">PORT ALLOCATION</div><h1>每个端口，都有明确的去向<span className="title-dot">.</span></h1><p>管理端口、固定节点与顺序；独立运行状态和控制位于设置。</p></div><button className="button primary" title={reason} disabled={disabled} onClick={event => onAdd(event.currentTarget)}><Plus size={16} aria-hidden="true" />添加端口</button></section>
+interface PortHeadingProps {
+  onAdd: (button: HTMLButtonElement) => void
+  disabled: boolean
+  reason?: string
+  onExport: () => void
+  exportUnavailableReason?: string
+  exportPending: boolean
+}
+
+export function PortHeading({ onAdd, disabled, reason, onExport, exportUnavailableReason, exportPending }: PortHeadingProps) {
+  return <section className="page-heading port-heading">
+    <div><div className="eyebrow">PORT ALLOCATION</div><h1>每个端口，都有明确的去向<span className="title-dot">.</span></h1><p>管理端口、固定节点与顺序；独立运行状态和控制位于设置。</p></div>
+    <div className="heading-actions">
+      <button type="button" className="button subtle" title={exportUnavailableReason} disabled={!!exportUnavailableReason}
+        aria-disabled={exportPending || undefined} onClick={onExport}>导出到剪贴板</button>
+      <button type="button" className="button primary" title={reason} disabled={disabled} onClick={event => onAdd(event.currentTarget)}><Plus size={16} aria-hidden="true" />添加端口</button>
+    </div>
+  </section>
 }
 
 export function Ports({ state, runtime, synthetic, busy, busyReason, applyPending, ping, onAdd, onEdit, onDelete, onPicker, onMove, groupFilter, onGroupFilter, selectedGroupButton, onRename }: PortsProps) {

@@ -1,6 +1,6 @@
-import { createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ManagerView } from '../../../src/renderer/App'
 import { PreviewEntry } from '../../../src/renderer/PreviewEntry'
 import { createDemoAdapter, createDemoState } from '../../../src/renderer/demo'
@@ -333,5 +333,188 @@ describe('independent workspace and port drafts', () => {
     fireEvent.click(nav('跟随系统'))
     expect(nav('跟随系统')).toHaveAttribute('aria-pressed', 'true')
     expect(document.documentElement).toHaveAttribute('data-theme', 'light')
+  })
+})
+
+describe('port clipboard export', () => {
+  const exportButton = () => nav('导出到剪贴板')
+  const exportDisabled = () => exportButton().matches(':disabled, [aria-disabled="true"]')
+  const writeText = vi.fn<(text: string) => Promise<void>>()
+  const readText = vi.fn<() => Promise<string>>()
+  let clipboardDescriptor: PropertyDescriptor | undefined
+  let user: ReturnType<typeof userEvent.setup>
+  const exportStatus = () => screen.queryAllByRole('status').find(status =>
+    /\b6\b/.test(status.textContent ?? '') && /端口/.test(status.textContent ?? ''))
+
+  beforeEach(() => {
+    clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    user = userEvent.setup()
+    writeText.mockReset().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText } })
+  })
+
+  afterEach(() => {
+    if (clipboardDescriptor) Object.defineProperty(navigator, 'clipboard', clipboardDescriptor)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+  })
+
+  it('writes all saved loopback URLs in stored order and isolates pending export from other actions', async () => {
+    const adapter = createDemoAdapter()
+    const { revision, portBindings } = createDemoState()
+    expect(await adapter.moveBinding({
+      expectedRevision: revision, bindingId: portBindings[5].id, anchorId: portBindings[0].id, position: 'before',
+    })).toMatchObject({ ok: true })
+    const beforeExport = await adapter.getState()
+    const manageStandalone = vi.spyOn(adapter, 'manageStandalone')
+    let finishWrite!: () => void
+    writeText.mockReturnValueOnce(new Promise<void>(resolve => { finishWrite = resolve }))
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+
+    await screen.findByRole('button', { name: '为端口 10812 选择节点' })
+    await user.click(nav('已绑定 5'))
+    await user.type(screen.getByRole('searchbox', { name: '搜索端口、名称或描述' }), '10808')
+    const table = within(screen.getByRole('table'))
+    expect(table.getAllByRole('row')).toHaveLength(2)
+    expect(table.getByRole('button', { name: '为端口 10808 选择节点' })).toBeVisible()
+    const button = exportButton()
+    const add = nav('添加端口')
+    button.focus()
+    await user.tab()
+    expect(add).toHaveFocus()
+    await user.tab({ shift: true })
+    expect(button).toHaveFocus()
+
+    fireEvent.click(button)
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(
+      'http://127.0.0.1:10813\nhttp://127.0.0.1:10808\nhttp://127.0.0.1:10809\nhttp://127.0.0.1:10810\nhttp://127.0.0.1:10811\nhttp://127.0.0.1:10812',
+    )
+    expect(exportDisabled()).toBe(true)
+    expect(add).toBeEnabled()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(exportStatus()).toBeUndefined()
+    await user.click(button)
+    expect(writeText).toHaveBeenCalledTimes(1)
+
+    finishWrite()
+    await waitFor(() => {
+      expect(exportStatus()).toBeVisible()
+      expect(exportStatus()).toHaveTextContent(/全部|所有|已保存|已添加|工作空间/)
+      expect(exportDisabled()).toBe(false)
+    })
+    expect(readText).not.toHaveBeenCalled()
+    expect(manageStandalone).not.toHaveBeenCalled()
+    expect(await adapter.getState()).toEqual(beforeExport)
+  })
+
+  it.each([
+    { timing: 'before', outcome: 'success' },
+    { timing: 'before', outcome: 'failure' },
+    { timing: 'after', outcome: 'success' },
+    { timing: 'after', outcome: 'failure' },
+  ] as const)('retires clipboard $outcome that settles $timing saving a new port order', async ({ timing, outcome }) => {
+    const adapter = createDemoAdapter()
+    const ports = createDemoState().portBindings.map(binding => binding.port)
+    const urls = (ordered: number[]) => ordered.map(port => `http://127.0.0.1:${port}`).join('\n')
+    const exportError = () => screen.queryByText(/^无法复制端口地址/)
+    let finishWrite!: () => void
+    writeText.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+      finishWrite = outcome === 'success' ? resolve : () => reject(new Error('clipboard denied'))
+    }))
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    const move = await screen.findByRole('button', { name: '下移端口 10808' })
+
+    await user.click(exportButton())
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(urls(ports))
+    if (timing === 'before') {
+      await act(finishWrite)
+      expect(outcome === 'success' ? exportStatus() : exportError()).toBeVisible()
+    }
+
+    await user.click(move)
+    const orderNotice = await screen.findByText('端口顺序已保存。')
+    if (timing === 'after') {
+      expect(exportDisabled()).toBe(true)
+      await user.click(exportButton())
+      expect(writeText).toHaveBeenCalledTimes(1)
+      await act(finishWrite)
+    }
+    expect(exportStatus()).toBeUndefined()
+    expect(exportError()).not.toBeInTheDocument()
+    expect(orderNotice).toBeVisible()
+    expect(writeText).toHaveBeenCalledTimes(1)
+
+    await user.click(nav('节点目录'))
+    await user.click(nav('端口分配'))
+    expect(exportStatus()).toBeUndefined()
+    expect(exportError()).not.toBeInTheDocument()
+    expect(exportDisabled()).toBe(false)
+
+    await user.click(exportButton())
+    const [first, second, ...rest] = ports
+    expect(writeText).toHaveBeenCalledTimes(2)
+    expect(writeText).toHaveBeenLastCalledWith(urls([second, first, ...rest]))
+    expect(exportStatus()).toBeVisible()
+  })
+
+  it('does not write when there are no saved ports', async () => {
+    render(<ManagerView adapter={createDemoAdapter('empty')} mode="synthetic" />)
+    await screen.findByRole('button', { name: '添加第一个端口' })
+    expect(exportDisabled()).toBe(true)
+    await user.click(exportButton())
+    expect(writeText).not.toHaveBeenCalled()
+    expect(nav('添加端口')).toBeEnabled()
+  })
+
+  it('blocks export of stale bindings until the workspace reloads', async () => {
+    const adapter = createDemoAdapter()
+    vi.spyOn(adapter, 'moveBinding').mockResolvedValueOnce({
+      ok: false, error: safeError('REVISION_CONFLICT', 'validation', '', true),
+    })
+    render(<ManagerView adapter={adapter} mode="synthetic" />)
+    const move = await screen.findByRole('button', { name: '下移端口 10808' })
+    await user.click(exportButton())
+    expect(exportStatus()).toBeVisible()
+
+    await user.click(move)
+    const reload = await screen.findByRole('button', { name: '重新载入工作空间' })
+    expect(exportStatus()).toBeUndefined()
+    expect(exportDisabled()).toBe(true)
+    await user.click(exportButton())
+    expect(writeText).toHaveBeenCalledTimes(1)
+
+    await user.click(reload)
+    await waitFor(() => expect(exportDisabled()).toBe(false))
+    expect(exportStatus()).toBeUndefined()
+    await user.click(exportButton())
+    expect(writeText).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['unavailable', 'throwing', 'rejecting'] as const)('offers a safe retry when the clipboard is %s', async failure => {
+    const clipboard = { writeText, readText }
+    const detail = 'synthetic clipboard failure detail'
+    const error = new DOMException(detail, 'NotAllowedError')
+    if (failure === 'unavailable') Object.defineProperty(navigator, 'clipboard', { value: undefined })
+    if (failure === 'throwing') writeText.mockImplementationOnce(() => { throw error })
+    if (failure === 'rejecting') writeText.mockRejectedValueOnce(error)
+    render(<ManagerView adapter={createDemoAdapter()} mode="synthetic" />)
+    await screen.findByRole('button', { name: '为端口 10808 选择节点' })
+
+    await user.click(exportButton())
+    const alert = await screen.findByRole('alert')
+    expect(alert).toBeVisible()
+    expect(alert).toHaveTextContent(/重试|再试|检查|权限|设置/)
+    expect(alert).not.toHaveTextContent(detail)
+    expect(alert).not.toHaveTextContent(error.name)
+    expect(exportStatus()).toBeUndefined()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(writeText).toHaveBeenCalledTimes(failure === 'unavailable' ? 0 : 1)
+
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard })
+    expect(exportDisabled()).toBe(false)
+    await user.click(exportButton())
+    await waitFor(() => expect(exportStatus()).toBeVisible())
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(writeText).toHaveBeenCalledTimes(failure === 'unavailable' ? 1 : 2)
+    expect(readText).not.toHaveBeenCalled()
   })
 })

@@ -37,6 +37,7 @@ interface ManagerViewProps {
   scenario?: DemoScenario
   onScenarioChange?: (scenario: DemoScenario) => void
   windowControls?: ReactNode
+  initialLoading?: ReactNode
 }
 
 export function ManagerView(props: ManagerViewProps) {
@@ -73,13 +74,17 @@ function bindingApplyMessage(saved: string, receipt: BindingApplyDto) {
   }
 }
 
-function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenarioChange, windowControls }: ManagerViewProps) {
+function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenarioChange, windowControls, initialLoading }: ManagerViewProps) {
   const synthetic = mode === 'synthetic'
   const bindingStorage = synthetic ? undefined : pingStorage
   const [state, setState] = useState<ManagerStateDto | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
+  const [portExport, setPortExport] = useState<
+    { kind: 'pending' } | { kind: 'error'; snapshot: string } | { kind: 'success'; snapshot: string; count: number } | null
+  >(null)
+  const exportingPorts = useRef(false)
   const [operation, setOperation] = useState<string | null>(null)
   const [stale, setStale] = useState(false)
   const [theme, setTheme] = useState<Theme>('system')
@@ -365,12 +370,42 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
     })
   }
 
-  return <div className="app-shell">
-    <a className="skip-link" href="#main-content" onClick={event => {
+  const exportUnavailableReason = !state || stale ? busyReason
+    : state.portBindings.length === 0 ? '没有可导出的已添加端口。' : undefined
+  // Reloading can return the same revision after the previous snapshot became stale.
+  const exportSnapshot = state && !stale ? `${state.revision}:${retry}` : null
+  async function exportPorts() {
+    const bindings = state?.portBindings
+    if (!bindings?.length || exportSnapshot === null || exportingPorts.current) return
+
+    exportingPorts.current = true
+    setPortExport({ kind: 'pending' })
+    try {
+      const clipboard = navigator.clipboard
+      if (typeof clipboard?.writeText !== 'function') {
+        setPortExport({ kind: 'error', snapshot: exportSnapshot })
+        return
+      }
+      const text = bindings.map(({ port }) => `http://127.0.0.1:${port}`).join('\n')
+      await clipboard.writeText(text)
+      if (live.current) setPortExport({ kind: 'success', snapshot: exportSnapshot, count: bindings.length })
+    } catch {
+      if (live.current) setPortExport({ kind: 'error', snapshot: exportSnapshot })
+    } finally {
+      exportingPorts.current = false
+    }
+  }
+
+  const currentPortExport = portExport?.kind === 'pending' || portExport?.snapshot === exportSnapshot ? portExport : null
+  const exportStatus = currentPortExport?.kind === 'pending' ? '正在复制端口地址…'
+    : currentPortExport?.kind === 'success' ? `已复制全部 ${currentPortExport.count} 个已添加端口的 HTTP 地址。` : ''
+  const startup = retry === 0 && !state && !loadError ? initialLoading : null
+  return <div className={startup ? 'app-shell app-shell--starting' : 'app-shell'}>
+    {!startup && <a className="skip-link" href="#main-content" onClick={event => {
       // The trusted renderer IPC document URL must remain unchanged.
       event.preventDefault(); main.current?.focus({ preventScroll: true }); main.current?.scrollIntoView({ block: 'start', inline: 'nearest' })
-    }}>跳到主要内容</a>
-    <aside className="app-sidebar">
+    }}>跳到主要内容</a>}
+    {!startup && <aside className="app-sidebar">
       <div className="brand"><img className="brand-mark" src={aliasmodeIcon} alt="" /><div>AliasMode<span>PORT MANAGER</span></div></div>
       <div className="workspace-label"><span className="workspace-dot" />本地工作空间<span className="demo-mini">{synthetic ? 'DEMO' : 'DESKTOP'}</span></div>
       <nav aria-label="主导航"><p className="section-label">工作空间</p>
@@ -382,7 +417,7 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
         {synthetic && onScenarioChange && <label className="scenario-control">演示场景<select value={scenario} onChange={event => onScenarioChange(event.target.value as DemoScenario)}><option value="normal">端口与异常示例</option><option value="empty">空数据</option><option value="loading">持续加载</option><option value="error">可重试错误</option><option value="large">10,000 节点</option></select></label>}
         <div className="theme-switch" role="group" aria-label="外观主题">{([{ value: 'light', title: '浅色', icon: Sun }, { value: 'dark', title: '深色', icon: Moon }, { value: 'system', title: '跟随系统', icon: Monitor }] as const).map(({ value, title, icon: Icon }) => <button key={value} aria-label={title} aria-pressed={theme === value} onClick={() => setTheme(value)}><Icon size={15} aria-hidden="true" /></button>)}<span>AliasMode · {synthetic ? '预览' : '本地'}</span></div>
       </div>
-    </aside>
+    </aside>}
     <div className="main-shell">
       <header className={windowControls ? 'topbar topbar--window' : 'topbar'}>
         <div className="topbar-content" data-tauri-drag-region={windowControls ? '' : undefined}>
@@ -391,8 +426,13 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
         </div>
         {windowControls}
       </header>
-      <main id="main-content" ref={main} tabIndex={-1}>
-        {page === 'ports' && <PortHeading disabled={busy} reason={busy ? busyReason : undefined} onAdd={button => open({ kind: 'binding' }, button)} />}
+      {startup || <main id="main-content" ref={main} tabIndex={-1}>
+        {page === 'ports' && <>
+          <PortHeading disabled={busy} reason={busy ? busyReason : undefined} onAdd={button => open({ kind: 'binding' }, button)}
+            onExport={() => void exportPorts()} exportUnavailableReason={exportUnavailableReason} exportPending={portExport?.kind === 'pending'} />
+          <div role="status" aria-atomic="true" className={exportStatus ? 'context-note notice' : 'sr-only'}>{exportStatus}</div>
+          {currentPortExport?.kind === 'error' && <div className="inline-error" role="alert">无法复制端口地址。请确认当前窗口支持并允许写入剪贴板，然后重试。</div>}
+        </>}
         {page === 'subscriptions' && <SubscriptionHeading busy={subscriptionsBusy || applyPending || downloadBlocked} hasSources={!!state?.sources.length} onAdd={button => open({ kind: 'subscription' }, button)} onUpdate={() => updateSubscriptions()} />}
         {page === 'settings' && <section className="page-heading"><div><div className="eyebrow">PREFERENCES</div><h1>设置<span className="title-dot">.</span></h1><p>管理独立端口、可信内核、测速站点与本机窗口行为。</p></div></section>}
         {operation && operation !== pingAction && (commandPending !== 'setTray' || page !== 'settings') && !modal && <div className="operation-progress context-note" role="status"><Loader2 aria-hidden="true" size={15} className="spin" />正在{operation}…</div>}
@@ -428,7 +468,7 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
           <StandaloneSettings status={standalone.status} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} startHiddenAvailable={!!adapter.setStartHidden} commandPending={commandPending} preferenceFeedback={preferenceFeedback}
             onForget={button => openStandalone('forgetCore', button)} onCommand={command => manageStandalone(command.action, 'enabled' in command ? command.enabled : undefined)} />
         </>}
-      </main>
+      </main>}
     </div>
     {state && <NodePicker binding={modal?.kind === 'picker' ? modal.binding : null} nodes={state.nodes} sources={state.sources} synthetic={synthetic} busy={!!operation} blocked={writesBlocked} applyReason={applyReason} ping={ping} error={actionError}
       onClose={close} onRestoreFocus={restoreFocus} onSelect={nodeId => {
