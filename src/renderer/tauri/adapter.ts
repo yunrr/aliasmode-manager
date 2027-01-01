@@ -6,6 +6,9 @@ import {
   ManagerApiSchemas,
   MAX_SOURCES,
   NodePingResultDtoSchema,
+  SafeResultSchema,
+  StandaloneCommandSchema,
+  StandaloneStatusSchema,
   UUIDSchema,
   safeError,
   type ApiResult,
@@ -69,7 +72,13 @@ function command<I extends object, O>(
 
 const schemas = ManagerApiSchemas
 const getState = command('get_state', schemas.getState)
-const getStandalone = command('get_standalone', schemas.getStandalone)
+const standaloneResponse = SafeResultSchema(StandaloneStatusSchema.extend({ startHidden: z.boolean() }))
+const standaloneRequest = z.discriminatedUnion('action', [
+  ...StandaloneCommandSchema.options,
+  z.strictObject({ action: z.literal('setStartHidden'), enabled: z.boolean() }),
+])
+const getStandalone = command('get_standalone', { request: schemas.getStandalone.request, response: standaloneResponse })
+const manageStandalone = command('manage_standalone', { request: standaloneRequest, response: standaloneResponse })
 
 const pingNodes: ManagerApi['pingNodes'] = async (input, onResult) => {
   const request = parseRequest(schemas.pingNodes.request, input)
@@ -104,10 +113,10 @@ const pingNodes: ManagerApi['pingNodes'] = async (input, onResult) => {
   } catch { return invalidReply() }
 }
 
-export const tauriManagerApi: ManagerApi = {
+export const tauriManagerApi = {
   getState: () => getState({}),
   getStandalone: () => getStandalone({}),
-  manageStandalone: command('manage_standalone', schemas.manageStandalone),
+  manageStandalone,
   saveBinding: command('save_binding', schemas.saveBinding),
   selectNode: command('select_node', schemas.selectNode),
   deleteBinding: command('delete_binding', schemas.deleteBinding),
@@ -120,4 +129,4 @@ export const tauriManagerApi: ManagerApi = {
   deleteSubscription: command('delete_subscription', schemas.deleteSubscription),
   updateSubscriptions: command('update_subscriptions', schemas.updateSubscriptions, subscriptionUpdateSchema),
   setSubscriptionRoute: command('set_subscription_route', schemas.setSubscriptionRoute),
-}
+} satisfies ManagerApi

@@ -115,7 +115,7 @@ impl Manager {
     }
 
     pub(super) fn status(&self, action_issue: Option<&'static str>) -> Value {
-        let (snapshot, configured, tray, phase, ports, applied, pending_without_plan, issue) = {
+        let (snapshot, tray, phase, ports, applied, pending_without_plan, issue) = {
             let control = self.control.lock().unwrap();
             let mut runtime = self.runtime.lock().unwrap();
             runtime.observe();
@@ -144,8 +144,7 @@ impl Manager {
                 })
             };
             (
-                Arc::clone(&control.snapshot.state),
-                control.snapshot.preferences.core.is_some(),
+                Arc::clone(&control.snapshot),
                 runtime.tray_enabled,
                 phase,
                 ports,
@@ -156,11 +155,13 @@ impl Manager {
         };
         let pending = applied.is_some_and(|fingerprint| {
             pending_without_plan
-                || !compiler::compile(&snapshot).is_ok_and(|plan| plan.fingerprint == fingerprint)
+                || !compiler::compile(&snapshot.state)
+                    .is_ok_and(|plan| plan.fingerprint == fingerprint)
         });
         json!({
-            "configured": configured,
+            "configured": snapshot.preferences.core.is_some(),
             "closeToTray": tray,
+            "startHidden": snapshot.preferences.start_hidden,
             "phase": phase,
             "ports": ports,
             "pendingChanges": pending,
@@ -177,7 +178,7 @@ impl Manager {
         cancel.check()?;
         let action = request_str(request, "action")?;
         let configured = current.preferences.core.is_some();
-        if self.cleanup_pending() && !matches!(action, "stop" | "setTray") {
+        if self.cleanup_pending() && !matches!(action, "stop" | "setTray" | "setStartHidden") {
             return Ok(self.status(None));
         }
         let issue = match action {
@@ -208,6 +209,19 @@ impl Manager {
             "setTray" => {
                 let enabled = request["enabled"].as_bool().ok_or(INTERNAL)?;
                 self.configure_tray(current, enabled, cancel)?
+            }
+            "setStartHidden" => {
+                let enabled = request["enabled"].as_bool().ok_or(INTERNAL)?;
+                if enabled == current.preferences.start_hidden {
+                    None
+                } else {
+                    let mut next = current.preferences.clone();
+                    next.start_hidden = enabled;
+                    cancel.check()?;
+                    self.commit(current, Arc::clone(&current.state), next, false)
+                        .err()
+                        .map(|_| "storage")
+                }
             }
             "chooseCore" => {
                 check_revision(&current.state, request)?;

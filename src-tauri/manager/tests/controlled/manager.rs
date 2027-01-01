@@ -223,7 +223,7 @@ fn wait_for_apply(manager: &Arc<Manager>, request: Value) -> Value {
 }
 
 fn running(manager: &Arc<Manager>, home: &Path, port: u16) -> u32 {
-    let expected = json!({"configured":true, "closeToTray":false, "phase":"running",
+    let expected = json!({"configured":true, "closeToTray":false, "startHidden":false, "phase":"running",
         "ports":[port], "pendingChanges":false, "issue":null});
     assert_eq!(call(manager, "getStandalone", json!({})), expected);
     verified_pid(home, port)
@@ -238,6 +238,7 @@ fn open(home: &Path, seeded: &State, trusted: &TrustedCore) -> Arc<Manager> {
             &Preferences {
                 core: Some(trusted.clone()),
                 close_to_tray: false,
+                start_hidden: false,
             },
         )
         .unwrap();
@@ -447,10 +448,30 @@ pub(super) fn run() {
         json!({"action":"restart", "expectedRevision":2}),
     );
     assert_eq!(restart["phase"], "running");
-    assert_ne!(running(&manager, &normal, new), new_pid);
+    let restarted_pid = running(&manager, &normal, new);
+    assert_ne!(restarted_pid, new_pid);
+
+    let mut expected = restart;
+    expected["startHidden"] = json!(true);
+    let hidden = call(
+        &manager,
+        "manageStandalone",
+        json!({"action":"setStartHidden","enabled":true}),
+    );
+    assert_eq!(hidden, expected);
+    assert_eq!(call(&manager, "getStandalone", json!({})), expected);
+    assert_eq!(verified_pid(&normal, new), restarted_pid);
+    assert_eq!(call(&manager, "getState", json!({}))["revision"], 2);
+    assert_eq!(manager.tray_preferences(), (false, true));
+
     manager.shutdown().unwrap();
     released(new);
     assert_eq!(normal.read_dir().unwrap().count(), 0);
     drop(manager);
+    let (persisted, prefs) = Store::open(&home).unwrap().read().unwrap();
+    assert_eq!(persisted.revision, 2);
+    assert!(prefs.core == Some(trusted));
+    assert!(!prefs.close_to_tray);
+    assert!(prefs.start_hidden);
     sandbox.close();
 }

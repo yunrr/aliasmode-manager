@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use aliasmode_manager::model::{Api, Cancel, Platform, TrustedCore};
 use tauri::AppHandle;
 
-use super::set_tray;
+use super::{set_tray, Tray};
 
 #[cfg(not(feature = "desktop-test"))]
 mod native;
@@ -53,9 +53,10 @@ impl Platform for Native {
     fn set_tray(&self, enabled: bool) -> bool {
         let (sender, receiver) = mpsc::sync_channel(1);
         let app = self.0.clone();
+        let tray = if enabled { Tray::OnClose } else { Tray::Absent };
         self.0
             .run_on_main_thread(move || {
-                let _ = sender.send(set_tray(&app, enabled).is_ok());
+                let _ = sender.send(set_tray(&app, tray).is_ok());
             })
             .is_ok()
             && receiver.recv().unwrap_or(false)

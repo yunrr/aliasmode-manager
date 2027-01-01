@@ -32,7 +32,10 @@ const revision = { expectedRevision: 0 }
 const binding = { port: 18080, label: '测试端口', nodeId: null }
 const pingRequest = { ...revision, nodeIds: [id] }
 const state: ManagerStateDto = { revision: 0, sources: [], nodes: [], portBindings: [] }
-const status: StandaloneStatus = { configured: false, closeToTray: false, phase: 'unconfigured', ports: [], pendingChanges: false, issue: null }
+const legacyStatus: StandaloneStatus = { configured: false, closeToTray: false, phase: 'unconfigured', ports: [], pendingChanges: false, issue: null }
+const status = { ...legacyStatus, startHidden: false }
+const settings = () => within(screen.getByRole('region', { name: '独立运行与托盘' }))
+const runtime = () => within(screen.getByRole('region', { name: '独立端口' }))
 const pingRow = { nodeId: id, status: 'ok', delayMs: 5, totalMs: 12 }
 const applied = { outcome: 'applied', issue: null }
 const fault = { code: 'SUBSCRIPTION_FETCH', stage: 'subscription', retryable: true }
@@ -77,6 +80,7 @@ describe('Tauri Manager API', () => {
     { command: 'get_state', call: () => api.getState(), request: {}, value: state },
     { command: 'get_standalone', call: () => api.getStandalone(), request: {}, value: status },
     { command: 'manage_standalone', call: () => api.manageStandalone({ action: 'stop' }), request: { action: 'stop' }, value: status },
+    { command: 'manage_standalone', call: () => api.manageStandalone({ action: 'setStartHidden', enabled: true }), request: { action: 'setStartHidden', enabled: true }, value: { ...status, startHidden: true } },
     { command: 'save_binding', call: () => api.saveBinding(draftUpdate), request: { ...draftUpdate, binding: { ...binding, group: '测试分组', description: '说明' } }, value: mutation },
     { command: 'select_node', call: () => api.selectNode(select), request: select, value: mutation },
     { command: 'delete_binding', call: () => api.deleteBinding(remove), request: remove, value: mutation },
@@ -115,6 +119,29 @@ describe('Tauri Manager API', () => {
       api.pingNodes({ ...pingRequest, nodeIds: [id, id.toUpperCase()] }),
     ])) expect(result).toEqual(invalidRequest)
     expect(ipc).not.toHaveBeenCalled()
+  })
+
+  it('requires an unversioned boolean request and an extended strict status on both standalone commands', async () => {
+    const action = 'setStartHidden'
+    type Command = Parameters<typeof api.manageStandalone>[0]
+    for (const request of [
+      { action },
+      { action, enabled: undefined },
+      { action, enabled: 'true' },
+      { action, enabled: true, expectedRevision: 0 },
+    ]) await expect(api.manageStandalone(request as Command)).resolves.toEqual(invalidRequest)
+    expect(ipc).not.toHaveBeenCalled()
+
+    for (const value of [
+      legacyStatus,
+      { ...status, startHidden: 'false' },
+      { ...status, startHidden: null },
+      { ...status, extra: true },
+    ]) {
+      ipc.mockResolvedValueOnce(ok(value)).mockResolvedValueOnce(ok(value))
+      await expect(api.getStandalone()).resolves.toEqual(invalidReply)
+      await expect(api.manageStandalone({ action, enabled: true })).resolves.toEqual(invalidReply)
+    }
   })
 
   it('preserves omission, null node assignment and explicit clearing', async () => {
@@ -255,6 +282,151 @@ describe('Tauri Manager API', () => {
 })
 
 describe('Tauri production entry', () => {
+  it('places the keyboard-operable startup switch directly after the close switch and saves each independently', async () => {
+    const saving = deferred()
+    let current = { ...status, configured: true, phase: 'running' as const, ports: [18080] }
+    ipc.mockImplementation(async (command, args) => {
+      if (command === 'get_state') return ok(state)
+      if (command === 'get_standalone') return ok(current)
+      if (command === 'manage_standalone') {
+        const { action, enabled } = (args as { request: { action: string; enabled: boolean } }).request
+        if (action === 'setStartHidden') {
+          if (enabled) await saving.promise
+          current = { ...current, startHidden: enabled }
+        } else current = { ...current, closeToTray: enabled }
+        return ok(current)
+      }
+      throw new Error('Unexpected test command')
+    })
+    const user = userEvent.setup()
+    render(<TauriEntry />)
+    await user.click(screen.getByRole('button', { name: '设置' }))
+    const close = settings().getByRole('switch', { name: '关闭窗口到托盘' })
+    const start = settings().getByRole('switch', { name: '启动时不显示界面' })
+    await waitFor(() => expect(start).toBeEnabled())
+    expect(settings().getAllByRole('switch')).toEqual([close, start])
+    expect(close.closest('.standalone-setting-row')?.nextElementSibling).toBe(start.closest('.standalone-setting-row'))
+    expect(start).toHaveAccessibleDescription(/下次启动.*系统托盘.*从托盘打开窗口/)
+    expect(start).toHaveAttribute('aria-checked', 'false')
+
+    close.focus()
+    await user.tab()
+    expect(start).toHaveFocus()
+    await user.keyboard(' ')
+    expect(start).toBeDisabled()
+    expect(close).toBeDisabled()
+    expect(start).toHaveAttribute('aria-checked', 'false')
+    expect(start).toHaveAccessibleDescription(/正在保存启动隐藏设置/)
+    expect(runtime().getByText('正在监听')).toBeVisible()
+    await user.click(close)
+    expect(ipc.mock.calls.filter(([command]) => command === 'manage_standalone')).toEqual([
+      ['manage_standalone', { request: { action: 'setStartHidden', enabled: true } }],
+    ])
+
+    const reads = ipc.mock.calls.filter(([command]) => command === 'get_standalone').length
+    await act(async () => saving.resolve(undefined))
+    expect(start).toHaveAttribute('aria-checked', 'true')
+    expect(start).toHaveAccessibleDescription(/启动时不显示界面：已开启/)
+    expect(close).toHaveAttribute('aria-checked', 'false')
+    expect(ipc.mock.calls.filter(([command]) => command === 'get_standalone').length).toBeGreaterThan(reads)
+
+    await user.click(close)
+    await waitFor(() => expect(close).toHaveAttribute('aria-checked', 'true'))
+    expect(start).toHaveAttribute('aria-checked', 'true')
+    await user.click(start)
+    await waitFor(() => expect(start).toHaveAttribute('aria-checked', 'false'))
+    expect(close).toHaveAttribute('aria-checked', 'true')
+    expect(ipc.mock.calls.filter(([command]) => command === 'manage_standalone')).toEqual([
+      ['manage_standalone', { request: { action: 'setStartHidden', enabled: true } }],
+      ['manage_standalone', { request: { action: 'setTray', enabled: true } }],
+      ['manage_standalone', { request: { action: 'setStartHidden', enabled: false } }],
+    ])
+    expect(desktopWindow.close).not.toHaveBeenCalled()
+  })
+
+  it('disables the startup switch until a valid read and reports storage and transport failures without claiming success', async () => {
+    const loading = deferred()
+    const refreshed = deferred()
+    const running = { ...status, closeToTray: true, configured: true, phase: 'running', ports: [18080] }
+    let readResult = loading.promise
+    const write = vi.fn().mockResolvedValueOnce(ok({ ...running, phase: 'error', ports: [], issue: 'storage' }))
+      .mockRejectedValueOnce(new Error('private transport diagnostic'))
+    ipc.mockImplementation(async (command) => {
+      if (command === 'get_state') return ok(state)
+      if (command === 'get_standalone') return readResult
+      if (command === 'manage_standalone') return write()
+      throw new Error('Unexpected test command')
+    })
+    const user = userEvent.setup()
+    render(<TauriEntry />)
+    await user.click(screen.getByRole('button', { name: '设置' }))
+    const start = settings().getByRole('switch', { name: '启动时不显示界面' })
+    const close = settings().getByRole('switch', { name: '关闭窗口到托盘' })
+    expect(start).toBeDisabled()
+    expect(start).toHaveTextContent('未读取')
+    await user.click(start)
+    expect(write).not.toHaveBeenCalled()
+
+    await act(async () => loading.resolve(ok(legacyStatus)))
+    expect(await runtime().findByText('状态不可用')).toBeVisible()
+    expect(start).toBeDisabled()
+    readResult = Promise.resolve(ok(running))
+    await user.click(runtime().getByRole('button', { name: '刷新独立状态' }))
+    await waitFor(() => expect(start).toBeEnabled())
+
+    await user.click(start)
+    expect(start).toHaveAccessibleDescription(/无法保存启动隐藏设置/)
+    expect(start).toHaveAttribute('aria-checked', 'false')
+    expect(close).toHaveAttribute('aria-checked', 'true')
+
+    readResult = refreshed.promise
+    await user.click(start)
+    expect(start).toHaveAccessibleDescription(/未能确认启动隐藏设置/)
+    expect(start).toHaveAttribute('aria-checked', 'false')
+    expect(close).toHaveAttribute('aria-checked', 'true')
+    expect(runtime().getByText('独立内核状态待确认')).toBeVisible()
+    expect(runtime().queryByText(/已核验本地监听/)).not.toBeInTheDocument()
+    expect(screen.queryByText('private transport diagnostic')).not.toBeInTheDocument()
+
+    await act(async () => refreshed.resolve(ok(running)))
+    expect(runtime().getByText('正在监听')).toBeVisible()
+    expect(start).toBeEnabled()
+  })
+
+  it('reports a saved startup preference while retaining the earlier tray storage error', async () => {
+    let current = status
+    ipc.mockImplementation(async (command, args) => {
+      if (command === 'get_state') return ok(state)
+      if (command === 'get_standalone') return ok(current)
+      if (command === 'manage_standalone') {
+        const { action, enabled } = (args as { request: { action: string; enabled: boolean } }).request
+        // Rust rolls back the tray change, retaining its storage issue in later status replies.
+        if (action === 'setTray') current = { ...current, issue: 'storage' }
+        else if (action === 'setStartHidden') current = { ...current, startHidden: enabled }
+        else throw new Error('Unexpected standalone action')
+        return ok(current)
+      }
+      throw new Error('Unexpected test command')
+    })
+    const user = userEvent.setup()
+    render(<TauriEntry />)
+    await user.click(screen.getByRole('button', { name: '设置' }))
+    const close = settings().getByRole('switch', { name: '关闭窗口到托盘' })
+    const start = settings().getByRole('switch', { name: '启动时不显示界面' })
+    await waitFor(() => expect(close).toBeEnabled())
+
+    await user.click(close)
+    expect(close).toHaveAttribute('aria-checked', 'false')
+    expect(close).toHaveAccessibleDescription(/无法保存托盘设置/)
+
+    await user.click(start)
+    expect(start).toHaveAttribute('aria-checked', 'true')
+    expect(start).toHaveAccessibleDescription(/启动时不显示界面：已开启/)
+    expect(close).toHaveAttribute('aria-checked', 'false')
+    expect(close).toHaveAccessibleDescription(/无法保存托盘设置/)
+    expect(runtime().getByRole('status')).toHaveTextContent('无法读取或保存独立运行设置')
+  })
+
   it('gates an ordinary browser without loading a workspace', () => {
     vi.mocked(isTauri).mockReturnValue(false)
     render(<TauriEntry />)

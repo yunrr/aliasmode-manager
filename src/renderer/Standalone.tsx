@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Cpu, Loader2, Monitor, RefreshCw, Square } from 'lucide-react'
-import type { ApiResult, ManagerStateDto, SafeError, StandaloneCommand, StandaloneStatus } from '../shared/contracts'
-import type { RendererAdapter } from './adapter'
+import type { ApiResult, ManagerStateDto, SafeError, StandaloneStatus } from '../shared/contracts'
+import type { RendererAdapter, RendererStandaloneCommand, RendererStandaloneStatus } from './adapter'
 import './standalone.css'
 
 const phaseLabels: Record<StandaloneStatus['phase'], string> = {
@@ -35,36 +35,56 @@ export function standaloneError(error: SafeError) {
   return '未能确认操作结果。请查看独立端口状态，再决定是否重试。'
 }
 
-export type TrayFeedback = { kind: 'saved'; enabled: boolean } | { kind: 'error'; message: string; reportedStatus?: StandaloneStatus }
-const trayStorageMessage = '无法保存托盘设置。请刷新状态后重试。'
-const trayUnconfirmedMessage = '未能确认托盘设置。请刷新状态后重试。'
+type PreferenceCommand = Extract<RendererStandaloneCommand, { enabled: boolean }>
+type StandalonePreference = PreferenceCommand['action']
+type PreferenceFeedback = { kind: 'saved'; enabled: boolean } | { kind: 'error'; message: string; reportedStatus?: RendererStandaloneStatus }
+export type StandalonePreferenceFeedback = Partial<Record<StandalonePreference, PreferenceFeedback | null>>
 
-export function trayFeedbackFromStatus(status: StandaloneStatus, enabled: boolean): TrayFeedback {
-  // A native failure can also mean rollback failed; the observed switch alone cannot confirm persistence.
-  if (status.issue === 'tray') return { kind: 'error', message: standaloneIssues.tray }
-  if (status.closeToTray === enabled) return { kind: 'saved', enabled }
-  if (status.issue === 'storage') return { kind: 'error', message: trayStorageMessage, reportedStatus: status }
-  return { kind: 'error', message: trayUnconfirmedMessage }
+const preferenceNames: Record<StandalonePreference, string> = {
+  setTray: '托盘设置',
+  setStartHidden: '启动隐藏设置',
 }
 
-export function trayFeedbackFromError(error: SafeError | null): TrayFeedback {
-  const message = error?.stage === 'storage' || error?.code === 'STORAGE_WRITE_FAILED' || error?.code === 'STORAGE_ENCRYPTION_UNAVAILABLE' ? trayStorageMessage
-    : error?.code === 'BUSY' ? standaloneIssues.busy : trayUnconfirmedMessage
+export function isStandalonePreference(action: RendererStandaloneCommand['action']): action is StandalonePreference {
+  return action === 'setTray' || action === 'setStartHidden'
+}
+
+function storageMessage(action: StandalonePreference) {
+  return `无法保存${preferenceNames[action]}。请刷新状态后重试。`
+}
+
+function unconfirmedMessage(action: StandalonePreference) {
+  return `未能确认${preferenceNames[action]}。请刷新状态后重试。`
+}
+
+export function preferenceFeedbackFromStatus({ action, enabled }: PreferenceCommand, status: RendererStandaloneStatus): PreferenceFeedback {
+  // A native tray failure can also mean rollback failed.
+  if (action === 'setTray' && status.issue === 'tray') return { kind: 'error', message: standaloneIssues.tray }
+  // The saved preference can match even when status carries an earlier storage issue.
+  const actual = action === 'setTray' ? status.closeToTray : status.startHidden
+  if (actual === enabled) return { kind: 'saved', enabled }
+  if (status.issue === 'storage') return { kind: 'error', message: storageMessage(action), reportedStatus: status }
+  return { kind: 'error', message: unconfirmedMessage(action) }
+}
+
+export function preferenceFeedbackFromError(action: StandalonePreference, error: SafeError | null): PreferenceFeedback {
+  const message = error?.stage === 'storage' || error?.code === 'STORAGE_WRITE_FAILED' || error?.code === 'STORAGE_ENCRYPTION_UNAVAILABLE' ? storageMessage(action)
+    : error?.code === 'BUSY' ? standaloneIssues.busy : unconfirmedMessage(action)
   return { kind: 'error', message }
 }
 
-type RuntimeStatus = StandaloneStatus & { ownershipUnconfirmed?: true }
-type StatusDisplay = { kind: 'known'; status: RuntimeStatus; reported: StandaloneStatus } | { kind: 'pending' | 'loading' | 'error'; status?: never }
+type RuntimeStatus = RendererStandaloneStatus & { ownershipUnconfirmed?: true }
+type StatusDisplay = { kind: 'known'; status: RuntimeStatus; reported: RendererStandaloneStatus } | { kind: 'pending' | 'loading' | 'error'; status?: never }
 
 const refreshDelay = 3000
-export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean, workspace: ManagerStateDto | null, commandPending: StandaloneCommand['action'] | null) {
-  type Snapshot = { adapter: RendererAdapter; status: StandaloneStatus | null; error: boolean; ownershipUnconfirmed?: boolean }
+export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean, workspace: ManagerStateDto | null, commandPending: RendererStandaloneCommand['action'] | null) {
+  type Snapshot = { adapter: RendererAdapter; status: RendererStandaloneStatus | null; error: boolean; ownershipUnconfirmed?: boolean }
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const [bindingPhase, setBindingPhase] = useState<'idle' | 'pending' | 'refreshing'>('idle')
   const bindingPending = bindingPhase === 'pending'
   const generation = useRef(0)
-  const flights = useRef(new WeakMap<RendererAdapter, Promise<ApiResult<StandaloneStatus> | null>>())
+  const flights = useRef(new WeakMap<RendererAdapter, Promise<ApiResult<RendererStandaloneStatus> | null>>())
 
   useEffect(() => {
     if (!relevant || commandPending || bindingPending) return
@@ -94,8 +114,8 @@ export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean,
   const reported = current?.status ?? null
   const status: RuntimeStatus | null = reported && current?.ownershipUnconfirmed ? { ...reported, ports: [], ownershipUnconfirmed: true } : reported
   const readError = current?.error ?? false
-  // Tray changes do not touch the core. Other commands still withdraw listening evidence while pending.
-  const display: StatusDisplay = bindingPhase !== 'idle' || (commandPending && commandPending !== 'setTray') ? { kind: 'pending' }
+  // Preference changes leave core ownership alone. Core commands withdraw listening evidence while pending.
+  const display: StatusDisplay = bindingPhase !== 'idle' || (commandPending && !isStandalonePreference(commandPending)) ? { kind: 'pending' }
     : status && reported ? { kind: 'known', status, reported } : { kind: readError ? 'error' : 'loading' }
   const afterBindingMutation = useCallback(() => {
     generation.current++
@@ -111,16 +131,16 @@ export function useStandaloneStatus(adapter: RendererAdapter, relevant: boolean,
     },
     afterBindingMutation,
     beforeCommand() { generation.current++ },
-    afterCommand(status: StandaloneStatus | null, action: StandaloneCommand['action']) {
+    afterCommand(status: RendererStandaloneStatus | null, action: RendererStandaloneCommand['action']) {
       generation.current++
-      if (action !== 'setTray') setSnapshot({ adapter, status, error: !status })
+      if (!isStandalonePreference(action)) setSnapshot({ adapter, status, error: !status })
       else setSnapshot(previous => {
         const prior = previous?.adapter === adapter ? previous : null
         if (!status) {
           // A missing receipt is not fresh evidence of the prior listeners or their release.
           return prior && (mayInterrupt(prior.status) || prior.ownershipUnconfirmed) ? { ...prior, ownershipUnconfirmed: true } : prior
         }
-        // A tray refusal can replace stopFailed in the shared issue field. An error with no
+        // A preference refusal can replace stopFailed in the shared issue field. An error with no
         // verified listeners cannot prove the previous or newly unconfirmed owner has stopped.
         const refusalMayMaskOwner = status.issue === 'tray' || status.issue === 'storage'
         const ownershipUnconfirmed = status.configured && refusalMayMaskOwner && (
@@ -154,7 +174,7 @@ interface RuntimeProps extends ReadState {
   disabledReason: string | null
   unversionedBlock: string | null
   hasBindings: boolean
-  trayFeedback: TrayFeedback | null
+  preferenceFeedback: StandalonePreferenceFeedback
   onConfirm: (action: StandaloneConfirmation, button: HTMLButtonElement) => void
 }
 
@@ -180,13 +200,15 @@ function StatusNote({ display, synthetic, omitIssue }: { display: StatusDisplay;
   </div>
 }
 
-export function StandaloneRuntime({ status, readError, display, refresh, synthetic, disabledReason, unversionedBlock, hasBindings, trayFeedback, onConfirm }: RuntimeProps) {
+export function StandaloneRuntime({ status, readError, display, refresh, synthetic, disabledReason, unversionedBlock, hasBindings, preferenceFeedback, onConfirm }: RuntimeProps) {
   const id = useId()
   const ports = display.status?.ports
   const interrupt = mayInterrupt(status)
   const starting = status?.phase === 'starting'
   const canStart = hasBindings || interrupt
-  const sameRefusal = display.kind === 'known' && trayFeedback?.kind === 'error' && trayFeedback.reportedStatus === display.reported
+  const sameRefusal = display.kind === 'known' && Object.values(preferenceFeedback).some(feedback =>
+    feedback?.kind === 'error' && feedback.reportedStatus === display.reported,
+  )
   const omitIssue = status?.issue === 'tray' || sameRefusal ? status?.issue : undefined
   const restartLabel = interrupt ? status?.pendingChanges ? '重启并应用变更' : '重启独立端口' : '启动独立端口'
   const runtimeBlock = disabledReason ?? (starting ? '正在核验启动结果。' : !canStart ? '请先为端口选择节点。' : null)
@@ -216,19 +238,55 @@ interface SettingsProps {
   synthetic: boolean
   disabledReason: string | null
   unversionedBlock: string | null
-  trayPending: boolean
-  trayFeedback: TrayFeedback | null
-  onCommand: (command: Extract<StandaloneCommand, { action: 'setTray' }> | { action: 'chooseCore' }) => void
+  startHiddenAvailable: boolean
+  commandPending: RendererStandaloneCommand['action'] | null
+  preferenceFeedback: StandalonePreferenceFeedback
+  onCommand: (command: PreferenceCommand | { action: 'chooseCore' }) => void
   onForget: (button: HTMLButtonElement) => void
 }
 
-export function StandaloneSettings({ status, synthetic, disabledReason, unversionedBlock, trayPending, trayFeedback, onCommand, onForget }: SettingsProps) {
+interface PreferenceSwitchProps {
+  action: StandalonePreference
+  heading: string
+  label: string
+  description: string
+  enabled: boolean | undefined
+  blocked: string | null
+  pending: boolean
+  feedback: PreferenceFeedback | null | undefined
+  onCommand: (command: PreferenceCommand) => void
+}
+
+function PreferenceSwitch({ action, heading, label, description, enabled, blocked, pending, feedback, onCommand }: PreferenceSwitchProps) {
   const id = useId()
-  const feedbackId = `${id}-tray-feedback`
+  const noteId = `${id}-note`
+  const feedbackId = `${id}-feedback`
+  const error = feedback?.kind === 'error' ? feedback.message : null
+  const saved = feedback?.kind === 'saved' && feedback.enabled === enabled
+  const message = pending ? `正在保存${preferenceNames[action]}…` : error ?? (saved ? `${label}：已${enabled ? '开启' : '关闭'}。` : '')
+  return <div className="standalone-setting-row">
+    <div>
+      <h3><Monitor size={15} aria-hidden="true" />{heading}</h3>
+      <p id={noteId}>{description}</p>
+    </div>
+    <div className="standalone-actions">
+      <button className="button subtle standalone-switch" role="switch" aria-checked={enabled ?? false} aria-label={label}
+        aria-describedby={`${noteId}${message ? ` ${feedbackId}` : ''}`} disabled={!!blocked || enabled === undefined}
+        title={blocked ?? (enabled === undefined ? '独立状态尚不可用。' : undefined)}
+        onClick={() => { if (enabled !== undefined) onCommand({ action, enabled: !enabled }) }}>
+        <span className="standalone-switch-track" aria-hidden="true" />{enabled === undefined ? '未读取' : enabled ? '开启' : '关闭'}
+      </button>
+      <p id={feedbackId} aria-live="polite" aria-atomic="true" className={!message ? 'sr-only' : error && !pending ? 'warning-text' : undefined}>{message}</p>
+    </div>
+  </div>
+}
+
+export function StandaloneSettings({ status, synthetic, disabledReason, unversionedBlock, startHiddenAvailable, commandPending, preferenceFeedback, onCommand, onForget }: SettingsProps) {
+  const id = useId()
   const blocked = disabledReason ?? (!status ? '独立状态尚不可用。' : status.phase === 'starting' ? '正在核验启动结果。' : null)
-  const trayIssue = trayFeedback?.kind === 'error' ? trayFeedback : status?.issue === 'tray' ? { message: standaloneIssues.tray } : null
-  const saved = trayFeedback?.kind === 'saved' && trayFeedback.enabled === status?.closeToTray ? trayFeedback : null
-  const trayMessage = trayPending ? '正在保存托盘设置…' : trayIssue?.message ?? (saved ? `关闭窗口到托盘：已${saved.enabled ? '开启' : '关闭'}。` : '')
+  const trayFeedback = preferenceFeedback.setTray
+  const trayIssue = trayFeedback?.kind !== 'error' && status?.issue === 'tray'
+    ? { kind: 'error' as const, message: standaloneIssues.tray } : trayFeedback
   return <section className="setting-panel standalone-settings" aria-labelledby={`${id}-heading`}>
     <h2 id={`${id}-heading`}><Cpu size={18} aria-hidden="true" />独立运行与托盘</h2>
     {synthetic && <p className="standalone-demo">仅内存模拟，不会打开文件对话框、启动内核或创建托盘。</p>}
@@ -243,18 +301,11 @@ export function StandaloneSettings({ status, synthetic, disabledReason, unversio
         <button className="button primary" disabled={!!blocked} title={blocked ?? undefined} onClick={() => onCommand({ action: 'chooseCore' })}>{synthetic ? '模拟' : ''}{status?.configured ? '更换内核' : '选择内核'}</button>
       </div>
     </div>
-    <div className="standalone-setting-row">
-      <div>
-        <h3><Monitor size={15} aria-hidden="true" />关闭窗口时</h3>
-        <p id={`${id}-tray-note`}>开启后，关闭窗口会释放界面，Manager 在系统托盘继续运行；从托盘可恢复窗口或退出。关闭此设置时，关闭窗口即退出。</p>
-      </div>
-      <div className="standalone-actions">
-        <button className="button subtle standalone-switch" role="switch" aria-checked={status?.closeToTray ?? false} aria-label="关闭窗口到托盘" aria-describedby={`${id}-tray-note${trayMessage ? ` ${feedbackId}` : ''}`} disabled={!!unversionedBlock || !status} title={unversionedBlock ?? (!status ? '独立状态尚不可用。' : undefined)}
-          onClick={() => { if (status) onCommand({ action: 'setTray', enabled: !status.closeToTray }) }}>
-          <span className="standalone-switch-track" aria-hidden="true" />{!status ? '未读取' : status.closeToTray ? '开启' : '关闭'}
-        </button>
-        <p id={feedbackId} aria-live="polite" aria-atomic="true" className={!trayMessage ? 'sr-only' : trayIssue && !trayPending ? 'warning-text' : undefined}>{trayMessage}</p>
-      </div>
-    </div>
+    <PreferenceSwitch action="setTray" heading="关闭窗口时" label="关闭窗口到托盘"
+      description="开启后，关闭窗口会释放界面，Manager 在系统托盘继续运行；从托盘可恢复窗口或退出。关闭此设置时，关闭窗口即退出。"
+      enabled={status?.closeToTray} blocked={unversionedBlock} pending={commandPending === 'setTray'} feedback={trayIssue} onCommand={onCommand} />
+    {startHiddenAvailable && <PreferenceSwitch action="setStartHidden" heading="启动时不显示界面" label="启动时不显示界面"
+      description="开启后，下次启动时 Manager 直接在系统托盘运行，可从托盘打开窗口。"
+      enabled={status?.startHidden} blocked={unversionedBlock} pending={commandPending === 'setStartHidden'} feedback={preferenceFeedback.setStartHidden} onCommand={onCommand} />}
   </section>
 }

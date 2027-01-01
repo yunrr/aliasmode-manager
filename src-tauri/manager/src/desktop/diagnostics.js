@@ -1,4 +1,4 @@
-/* global window, document, requestAnimationFrame, innerWidth, innerHeight, devicePixelRatio, MutationObserver, setTimeout, clearTimeout, isSmoke, firstWindow */
+/* global window, document, requestAnimationFrame, innerWidth, innerHeight, devicePixelRatio, MutationObserver, setTimeout, clearTimeout, isSmoke, isTrayStart, firstWindow */
 (() => {
   const prefix = 'ManagerDiagnostic:'
   const row = () => document.querySelector('tr[data-port="10808"]')
@@ -185,6 +185,11 @@
         onSmokeEvent('minimize', () => visibleControl('最小化').click())
       }
     } else {
+      if (isTrayStart) {
+        const runtime = await window.__TAURI_INTERNALS__.invoke('get_standalone', { request: {} })
+        check(runtime.ok && runtime.value.startHidden === true && runtime.value.closeToTray === false)
+        check(!runtime.value.configured && runtime.value.ports.length === 0)
+      }
       clearTimeout(deadline)
     }
     report(`ready:${innerWidth}:${innerHeight}`)

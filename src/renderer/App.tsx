@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Check, CircleAlert, FlaskConical, Layers3, Loader2, Monitor, Moon, Network, Rss, Settings2, ShieldCheck, Sun } from 'lucide-react'
-import { BindingGroupSchema, type ApiResult, type BindingDto, type BindingApplyDto, type BindingMutationDto, type ManagerStateDto, type SaveSubscriptionRequest, type SourceDto, type StandaloneCommand } from '../shared/contracts'
-import type { RendererAdapter, RunAction } from './adapter'
+import { BindingGroupSchema, type ApiResult, type BindingDto, type BindingApplyDto, type BindingMutationDto, type ManagerStateDto, type SaveSubscriptionRequest, type SourceDto } from '../shared/contracts'
+import type { RendererAdapter, RendererStandaloneCommand, RunAction } from './adapter'
 import type { DemoScenario } from './demo'
 import aliasmodeIcon from './assets/aliasmode.svg'
 import { assignmentBlocker, directSubscriptionRoute, errorLabel, sameSubscriptionRoute, subscriptionRouteTarget, type Theme } from './model'
@@ -10,7 +10,7 @@ import { pingAction, useNodePing } from './node-ping'
 import { Nodes } from './Nodes'
 import { Modal, ModalBody } from './Operations'
 import { PortHeading, Ports } from './Ports'
-import { mayInterrupt, standaloneConfirmation, standaloneError, standaloneIssues, StandaloneRuntime, StandaloneSettings, trayFeedbackFromError, trayFeedbackFromStatus, useStandaloneStatus, type StandaloneConfirmation, type TrayFeedback } from './Standalone'
+import { isStandalonePreference, mayInterrupt, preferenceFeedbackFromError, preferenceFeedbackFromStatus, standaloneConfirmation, standaloneError, standaloneIssues, StandaloneRuntime, StandaloneSettings, useStandaloneStatus, type StandaloneConfirmation, type StandalonePreferenceFeedback } from './Standalone'
 import { QuickSubscriptionForm, SubscriptionForm, SubscriptionHeading, Subscriptions, type UpdateOutcome } from './Subscriptions'
 import { SubscriptionRouteForm, SubscriptionRouteSummary } from './SubscriptionRoute'
 import { useSubscriptionSync } from './subscription-sync'
@@ -95,8 +95,8 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
   const running = useRef(false)
   const live = useRef(false)
   const initial = useRef<{ retry: number; request: Promise<ApiResult<ManagerStateDto>> } | null>(null)
-  const [commandPending, setCommandPending] = useState<StandaloneCommand['action'] | null>(null)
-  const [trayFeedback, setTrayFeedback] = useState<TrayFeedback | null>(null)
+  const [commandPending, setCommandPending] = useState<RendererStandaloneCommand['action'] | null>(null)
+  const [preferenceFeedback, setPreferenceFeedback] = useState<StandalonePreferenceFeedback>({})
   useLayoutEffect(() => { live.current = true; return () => { live.current = false } }, [])
 
   useEffect(() => {
@@ -185,7 +185,7 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
   }, [adapter, bindingFeedback, bindingStorage, currentBindingFeedback, refreshAfterBinding, stale])
   const unversionedBlock = operation ? busyReason : standaloneDisplay.kind === 'pending' && !commandPending ? '正在确认独立端口状态。' : null
   const standaloneBlock = busy ? busyReason : unversionedBlock
-  const standaloneBlockFor = (action: StandaloneCommand['action']) => action === 'chooseCore' || action === 'restart' ? standaloneBlock : unversionedBlock
+  const standaloneBlockFor = (action: RendererStandaloneCommand['action']) => action === 'chooseCore' || action === 'restart' ? standaloneBlock : unversionedBlock
   const pingBlock = busy ? busyReason : applyReason ?? (synthetic ? null : !standalone.display.status ? '独立内核状态尚不可用。' : !standalone.display.status.configured ? '请先在设置中确认可信 Mihomo 内核。' : null)
 
   const run: RunAction = async (label, request, options = {}) => {
@@ -254,17 +254,22 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
     if (standaloneBlockFor(action) || !standalone.status?.configured) return
     open({ kind: 'standalone', action, expectedRevision: state?.revision, interrupts: mayInterrupt(standalone.status) }, button)
   }
-  function manageStandalone(action: StandaloneCommand['action'], enabled?: boolean) {
+  function manageStandalone(action: RendererStandaloneCommand['action'], enabled?: boolean) {
     if (standaloneBlockFor(action) || running.current || !standalone.status) return
     const confirmation = modal?.kind === 'standalone' && modal.action === action ? modal : null
-    let request: StandaloneCommand
+    let request: RendererStandaloneCommand
     if (action === 'chooseCore' || action === 'restart') {
       if (!state) return
       request = { action, expectedRevision: state.revision }
-    } else if (action === 'setTray') {
+    } else if (isStandalonePreference(action)) {
       if (enabled === undefined) return
       request = { action, enabled }
     } else request = { action }
+    if (action === 'setStartHidden' && typeof standalone.status.startHidden !== 'boolean') return
+    const submit = request.action === 'setStartHidden'
+      ? adapter.setStartHidden?.bind(adapter, request.enabled)
+      : () => adapter.manageStandalone(request)
+    if (!submit) return
     if (action === 'restart' || action === 'stop' || action === 'forgetCore') {
       if (!standalone.status.configured || !confirmation || confirmation.consumed) return
       if (action === 'restart' && (confirmation.expectedRevision !== state?.revision || confirmation.interrupts !== mayInterrupt(standalone.status))) {
@@ -272,19 +277,19 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
       }
       setModal({ ...confirmation, consumed: true })
     }
-    const label = action === 'chooseCore' ? '等待内核选择及信任确认' : action === 'restart' ? (confirmation?.interrupts ? '重启独立内核' : '启动独立内核') : action === 'stop' ? '停止独立内核' : action === 'forgetCore' ? '撤销内核信任' : '保存托盘设置'
+    const label = action === 'chooseCore' ? '等待内核选择及信任确认' : action === 'restart' ? (confirmation?.interrupts ? '重启独立内核' : '启动独立内核') : action === 'stop' ? '停止独立内核' : action === 'forgetCore' ? '撤销内核信任' : action === 'setStartHidden' ? '保存启动隐藏设置' : '保存托盘设置'
     standalone.beforeCommand()
     setCommandPending(action)
-    if (action === 'setTray') setTrayFeedback(null)
-    void run(label, () => adapter.manageStandalone(request), {
+    if (isStandalonePreference(action)) setPreferenceFeedback(previous => ({ ...previous, [action]: null }))
+    void run(label, submit, {
       onError: error => {
-        if (action === 'setTray') setTrayFeedback(trayFeedbackFromError(error))
+        if (isStandalonePreference(action)) setPreferenceFeedback(previous => ({ ...previous, [action]: preferenceFeedbackFromError(action, error) }))
         else setActionError(error ? standaloneError(error) : '独立操作的返回结果不可用。请刷新状态后再操作。')
       },
       settled: value => {
         standalone.afterCommand(value, action); setCommandPending(null)
         if (!value) return
-        if (request.action === 'setTray') setTrayFeedback(trayFeedbackFromStatus(value, request.enabled))
+        if ('enabled' in request) setPreferenceFeedback(previous => ({ ...previous, [request.action]: preferenceFeedbackFromStatus(request, value) }))
         if (confirmation) close()
         if (!value.issue && action === 'forgetCore' && !value.configured) setNotice('已撤销内核信任。已保存的端口绑定仍保留。')
       },
@@ -414,14 +419,14 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
             onEdit={(source, button) => open({ kind: 'subscription', source }, button)} onDelete={(source, button) => open({ kind: 'deleteSubscription', source }, button)} onUpdate={updateSubscriptions} />
         </>}
         {page === 'settings' && <>
-          <StandaloneRuntime {...standalone} display={standaloneDisplay} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} hasBindings={!!state?.portBindings.some(binding => binding.nodeId !== null)} trayFeedback={trayFeedback} onConfirm={openStandalone} />
+          <StandaloneRuntime {...standalone} display={standaloneDisplay} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} hasBindings={!!state?.portBindings.some(binding => binding.nodeId !== null)} preferenceFeedback={preferenceFeedback} onConfirm={openStandalone} />
           {state && <PingSettings url={state.pingUrl} disabled={writesBlocked} pending={operation === '保存测速站点'} onSave={url => {
             void run('保存测速站点', () => adapter.setPingUrl({ expectedRevision: state.revision, url }), {
               after: value => { publish(value); setNotice('已保存测速站点。') },
             })
           }} />}
-          <StandaloneSettings status={standalone.status} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} trayPending={commandPending === 'setTray'} trayFeedback={trayFeedback}
-            onForget={button => openStandalone('forgetCore', button)} onCommand={command => manageStandalone(command.action, command.action === 'setTray' ? command.enabled : undefined)} />
+          <StandaloneSettings status={standalone.status} synthetic={synthetic} disabledReason={standaloneBlock} unversionedBlock={unversionedBlock} startHiddenAvailable={!!adapter.setStartHidden} commandPending={commandPending} preferenceFeedback={preferenceFeedback}
+            onForget={button => openStandalone('forgetCore', button)} onCommand={command => manageStandalone(command.action, 'enabled' in command ? command.enabled : undefined)} />
         </>}
       </main>
     </div>

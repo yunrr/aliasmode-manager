@@ -2,6 +2,7 @@ use super::*;
 use crate::model::{Node, Source, TrustedCore};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::thread;
@@ -171,6 +172,16 @@ fn unknown_temporary_cleanup_stays_visible_and_blocks_core_commands_and_shutdown
         "SUBSCRIPTION_NODE",
     );
     assert_eq!(platform.confirmations.load(Ordering::SeqCst), 0);
+    let mut expected = status;
+    expected["startHidden"] = json!(true);
+    assert_eq!(
+        ok(
+            &manager,
+            "manageStandalone",
+            json!({"action":"setStartHidden","enabled":true})
+        ),
+        expected
+    );
     assert_eq!(ok(&manager, "getState", json!({})), before);
 
     let saved = ok(
@@ -576,6 +587,114 @@ fn tray_refusal_isolated_and_tray_opt_in_restored_once() {
 }
 
 #[test]
+fn start_hidden_round_trips_independently_of_the_resident_tray() {
+    let root = sandbox();
+    let native = Arc::new(Native::default());
+    let manager = Manager::open(root.path(), native.clone()).unwrap();
+    manager.boot().unwrap();
+    let state = ok(&manager, "getState", json!({}));
+    assert_eq!(manager.tray_preferences(), (false, false));
+    assert_eq!(
+        ok(&manager, "getStandalone", json!({}))["startHidden"],
+        false
+    );
+    let enabled = ok(
+        &manager,
+        "manageStandalone",
+        json!({"action":"setStartHidden","enabled":true}),
+    );
+    assert_eq!(enabled["startHidden"], true);
+    assert_eq!(enabled["closeToTray"], false);
+    assert_eq!(native.tray_calls.load(Ordering::SeqCst), 0);
+    manager.shutdown().unwrap();
+    drop(manager);
+
+    let manager = Manager::open(root.path(), native.clone()).unwrap();
+    assert_eq!(manager.tray_preferences(), (false, true));
+    manager.boot().unwrap();
+    assert_eq!(ok(&manager, "getStandalone", json!({})), enabled);
+    assert_eq!(native.tray_calls.load(Ordering::SeqCst), 0);
+
+    for (action, enabled, close_to_tray, start_hidden, tray_calls) in [
+        ("setTray", true, true, true, 1),
+        ("setTray", false, false, true, 2),
+        ("setTray", true, true, true, 3),
+        ("setStartHidden", false, true, false, 3),
+    ] {
+        let status = ok(
+            &manager,
+            "manageStandalone",
+            json!({"action":action,"enabled":enabled}),
+        );
+        assert_eq!(status["startHidden"], start_hidden);
+        assert_eq!(status["closeToTray"], close_to_tray);
+        assert_eq!(status["issue"], Value::Null);
+        assert_eq!(manager.tray_preferences(), (close_to_tray, start_hidden));
+        assert_eq!(native.tray_calls.load(Ordering::SeqCst), tray_calls);
+    }
+    assert_eq!(ok(&manager, "getState", json!({})), state);
+    manager.shutdown().unwrap();
+    drop(manager);
+
+    let manager = Manager::open(root.path(), native.clone()).unwrap();
+    assert_eq!(manager.tray_preferences(), (true, false));
+    manager.boot().unwrap();
+    assert_eq!(native.tray_calls.load(Ordering::SeqCst), 4);
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn start_hidden_handles_no_op_cancellation_write_failure_and_retry() {
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let root = sandbox();
+    let manager = Manager::open(root.path(), Arc::new(Native::default())).unwrap();
+    manager.boot().unwrap();
+    let path = root.path().join("store/current/pair.dpapi");
+    let disabled = ok(&manager, "getStandalone", json!({}));
+    let disable = json!({"action":"setStartHidden","enabled":false});
+    assert_eq!(ok(&manager, "manageStandalone", disable.clone()), disabled);
+    assert!(!path.exists());
+
+    let enabled = ok(
+        &manager,
+        "manageStandalone",
+        json!({"action":"setStartHidden","enabled":true}),
+    );
+    assert_eq!(enabled["startHidden"], true);
+    let original = fs::read(&path).unwrap();
+    let cancel = Cancel::default();
+    cancel.cancel();
+    expect_fault(
+        manager.call("manageStandalone", disable.clone(), &cancel, None),
+        "CANCELLED",
+    );
+    assert_eq!(ok(&manager, "getStandalone", json!({})), enabled);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let blocker = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    let mut expected_failure = enabled.clone();
+    expected_failure["issue"] = json!("storage");
+    assert_eq!(
+        ok(&manager, "manageStandalone", disable.clone()),
+        expected_failure
+    );
+    assert_eq!(manager.tray_preferences(), (false, true));
+    assert_eq!(ok(&manager, "getStandalone", json!({})), enabled);
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    drop(blocker);
+    assert_eq!(ok(&manager, "manageStandalone", disable), disabled);
+    assert_eq!(manager.tray_preferences(), (false, false));
+    assert_eq!(ok(&manager, "getState", json!({}))["revision"], 0);
+    manager.shutdown().unwrap();
+}
+
+#[test]
 fn original_window_approval_excludes_writes_and_shutdown_drains() {
     let root = sandbox();
     let (selected, dialog) = sync_channel(0);
@@ -614,6 +733,15 @@ fn original_window_approval_excludes_writes_and_shutdown_drains() {
             call(&manager, "manageStandalone", json!({"action":"stop"})),
             "BUSY",
         );
+        expect_fault(
+            call(
+                &manager,
+                "manageStandalone",
+                json!({"action":"setStartHidden","enabled":true}),
+            ),
+            "BUSY",
+        );
+        assert_eq!(manager.tray_preferences(), (false, false));
         let quitting = scope.spawn(|| {
             let result = manager.shutdown();
             done.store(true, Ordering::SeqCst);

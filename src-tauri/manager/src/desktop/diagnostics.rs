@@ -25,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    allowed_navigation, desktop_error, internal, request_exit, show, Host, HostResult, HEIGHT,
-    WIDTH,
+    allowed_navigation, desktop_error, internal, request_exit, show, Host, HostResult, Tray,
+    HEIGHT, TRAY, WIDTH,
 };
 
 const PORT: u16 = 10808;
@@ -40,6 +40,7 @@ const HELD_NODE: &str = "00000000-0000-4000-8000-000000000079";
 enum Mode {
     Smoke,
     Benchmark,
+    TrayStart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,7 +108,8 @@ impl Run {
             0,
             &state,
             &Preferences {
-                close_to_tray: true,
+                close_to_tray: self.mode != Mode::TrayStart,
+                start_hidden: self.mode == Mode::TrayStart,
                 core: None,
             },
         )
@@ -168,6 +170,7 @@ pub(super) fn prepare() -> HostResult<(Run, PathBuf)> {
     ) {
         (Some("--smoke"), None) => Mode::Smoke,
         (Some("--benchmark"), None) => Mode::Benchmark,
+        (Some("--tray-start"), None) => Mode::TrayStart,
         _ => return Err("arguments"),
     };
     let profile = PathBuf::from(env::var_os("M1_PROFILE").ok_or("profile-required")?);
@@ -235,8 +238,9 @@ pub(super) fn window_builder<'a>(
         .focusable(false)
         .skip_taskbar(true)
         .initialization_script(format!(
-            "const isSmoke = {};\nconst firstWindow = {first};\n{script}",
-            run.mode == Mode::Smoke
+            "const isSmoke = {};\nconst isTrayStart = {};\nconst firstWindow = {first};\n{script}",
+            run.mode == Mode::Smoke,
+            run.mode == Mode::TrayStart
         ))
         .on_document_title_changed(move |window, title| {
             if !title.starts_with(PREFIX) {
@@ -366,7 +370,17 @@ fn report(window: &WebviewWindow, run: &Run, message: &str) -> HostResult {
         return Err("renderer-probe");
     }
     protocol.opened += 1;
-    if run.mode == Mode::Benchmark {
+    if run.mode == Mode::TrayStart {
+        let shell = host.shell.lock().map_err(|_| "shell-state")?;
+        if shell.generation != 1
+            || shell.tray != Tray::Absent
+            || app.tray_by_id(TRAY).is_some()
+            || app.webview_windows().len() != 1
+        {
+            return Err("tray-start-restore-state");
+        }
+    }
+    if run.mode != Mode::Smoke {
         protocol.step = Step::Ready;
         return marker("READY");
     }
@@ -383,14 +397,18 @@ fn report(window: &WebviewWindow, run: &Run, message: &str) -> HostResult {
     probe_minimize(window)
 }
 
-pub(super) fn close_requested(run: &Run) -> HostResult {
-    if run.mode == Mode::Smoke {
-        let mut protocol = run.protocol.lock().map_err(|_| "protocol-state")?;
-        if protocol.step != Step::AwaitingClose {
-            return Err("close-request-state");
-        }
-        protocol.step = Step::Closing;
+pub(super) fn close_requested(run: &Run, tray_close: bool) -> HostResult {
+    let (expected, next) = match (run.mode, tray_close) {
+        (Mode::Smoke, true) => (Step::AwaitingClose, Step::Closing),
+        (Mode::TrayStart, false) => (Step::Closing, Step::Quit),
+        (Mode::TrayStart, true) => return Err("tray-start-close-policy"),
+        _ => return Ok(()),
+    };
+    let mut protocol = run.protocol.lock().map_err(|_| "protocol-state")?;
+    if protocol.step != expected {
+        return Err("close-request-state");
     }
+    protocol.step = next;
     Ok(())
 }
 
@@ -431,6 +449,12 @@ pub(super) fn closed(app: &AppHandle, run: &Run) -> HostResult {
 
 pub(super) fn succeeded(run: &Run) -> HostResult {
     let protocol = run.protocol.lock().map_err(|_| "protocol-state")?;
+    if run.mode == Mode::TrayStart {
+        if protocol.step != Step::Quit || protocol.opened != 1 || protocol.closed != 0 {
+            return Err("tray-start-quit-state");
+        }
+        return marker("TRAY_START_OK");
+    }
     if protocol.step != Step::Quit || protocol.opened != 2 {
         return Err("quit-state");
     }
@@ -454,7 +478,7 @@ fn command(app: &AppHandle, run: &Run, line: &str) -> HostResult {
                 .close()
                 .map_err(|_| "window-close")
         }
-        ("SHOW\n" | "SHOW\r\n", Step::Tray, 1, 1) => {
+        ("SHOW\n" | "SHOW\r\n", Step::Tray, 0, 0) | ("SHOW\n" | "SHOW\r\n", Step::Tray, 1, 1) => {
             protocol.step = Step::Opening;
             drop(protocol);
             show(app)
@@ -469,7 +493,29 @@ fn command(app: &AppHandle, run: &Run, line: &str) -> HostResult {
     }
 }
 
+// --tray-start uses a fresh M1_PROFILE under .runtime/rust-full. Wait for
+// TRAY_READY before sending SHOW, then wait for READY and send CLOSE. Each
+// command is a line on stdin. Successful shutdown emits TRAY_START_OK.
 pub(super) fn start(app: &AppHandle, run: &Arc<Run>) -> HostResult {
+    if run.mode == Mode::TrayStart {
+        let host = app.state::<Host>();
+        let shell = host.shell.lock().map_err(|_| "shell-state")?;
+        if shell.window.is_some()
+            || shell.generation != 0
+            || shell.tray != Tray::Startup
+            || app.tray_by_id(TRAY).is_none()
+            || !app.webview_windows().is_empty()
+            || host
+                .profile
+                .try_exists()
+                .map_err(|_| "tray-start-profile")?
+        {
+            return Err("tray-start-cold-state");
+        }
+        drop(shell);
+        run.protocol.lock().map_err(|_| "protocol-state")?.step = Step::Tray;
+        marker("TRAY_READY")?;
+    }
     let handle = app.clone();
     let run = run.clone();
     thread::Builder::new()
@@ -485,7 +531,10 @@ pub(super) fn start(app: &AppHandle, run: &Arc<Run>) -> HostResult {
             loop {
                 let mut line = String::new();
                 let count = input.by_ref().take(16).read_line(&mut line).unwrap_or(0);
-                let done = count == 0 || matches!(line.as_str(), "QUIT\n" | "QUIT\r\n");
+                let done = count == 0
+                    || matches!(line.as_str(), "QUIT\n" | "QUIT\r\n")
+                    || (run.mode == Mode::TrayStart
+                        && matches!(line.as_str(), "CLOSE\n" | "CLOSE\r\n"));
                 let app = handle.clone();
                 let run = run.clone();
                 let dispatch = handle.run_on_main_thread(move || {

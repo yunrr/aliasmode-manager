@@ -42,6 +42,26 @@ enum Phase {
     Exiting,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tray {
+    Absent,
+    Startup,
+    OnClose,
+}
+
+impl Tray {
+    fn close_to_tray(self) -> bool {
+        self == Self::OnClose
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Exit(i32),
+    Show,
+    Hidden,
+}
+
 #[derive(Clone)]
 struct Session {
     label: String,
@@ -52,9 +72,48 @@ struct Shell {
     phase: Phase,
     window: Option<Session>,
     generation: u64,
-    tray: bool,
+    tray: Tray,
+    show_requested: bool,
     exit_requested: Option<i32>,
     scheduler: Option<mpsc::Sender<()>>,
+}
+
+impl Shell {
+    fn starting() -> Self {
+        Self {
+            phase: Phase::Starting,
+            window: None,
+            generation: 0,
+            tray: Tray::Absent,
+            show_requested: false,
+            exit_requested: None,
+            scheduler: None,
+        }
+    }
+
+    fn request_show(&mut self) -> bool {
+        match self.phase {
+            Phase::Starting => {
+                self.show_requested = true;
+                false
+            }
+            Phase::Open => true,
+            #[cfg(not(feature = "desktop-test"))]
+            Phase::Retry => true,
+            _ => false,
+        }
+    }
+
+    fn complete_startup(&mut self, start_hidden: bool) -> Startup {
+        self.phase = Phase::Open;
+        if let Some(code) = self.exit_requested {
+            Startup::Exit(code)
+        } else if !start_hidden || self.show_requested || self.tray == Tray::Absent {
+            Startup::Show
+        } else {
+            Startup::Hidden
+        }
+    }
 }
 
 struct Host {
@@ -101,11 +160,8 @@ fn check_webview_profile(profile: &Path) -> Api<()> {
 fn show(app: &AppHandle) -> HostResult {
     let host = app.state::<Host>();
     let mut shell = host.shell.lock().map_err(|_| "shell-state")?;
-    match shell.phase {
-        Phase::Open => {}
-        #[cfg(not(feature = "desktop-test"))]
-        Phase::Retry => {}
-        _ => return Ok(()),
+    if !shell.request_show() {
+        return Ok(());
     }
     if let Some(session) = &shell.window {
         let label = session.label.clone();
@@ -157,6 +213,14 @@ fn show(app: &AppHandle) -> HostResult {
     diagnostics::reveal(&window)?;
     #[cfg(not(feature = "desktop-test"))]
     let _ = window;
+
+    let startup_tray = {
+        let shell = host.shell.lock().map_err(|_| "shell-state")?;
+        shell.phase == Phase::Open && shell.tray == Tray::Startup
+    };
+    if startup_tray {
+        set_tray(app, Tray::Absent)?;
+    }
     Ok(())
 }
 
@@ -183,17 +247,18 @@ fn restore(app: &AppHandle) {
     }
 }
 
-fn set_tray(app: &AppHandle, enabled: bool) -> HostResult {
+fn set_tray(app: &AppHandle, target: Tray) -> HostResult {
     let host = app.state::<Host>();
     let shell = host.shell.lock().map_err(|_| "shell-state")?;
     if !matches!(shell.phase, Phase::Starting | Phase::Open) {
         return Err("tray-state");
     }
-    if shell.tray == enabled {
+    let prior = shell.tray;
+    if prior == target {
         return Ok(());
     }
     drop(shell);
-    if enabled {
+    if prior == Tray::Absent {
         let show = MenuItem::with_id(app, SHOW, "显示 Manager", true, None::<&str>)
             .map_err(|_| "tray-menu")?;
         let quit =
@@ -206,21 +271,6 @@ fn set_tray(app: &AppHandle, enabled: bool) -> HostResult {
             .icon(icon)
             .tooltip(TITLE)
             .show_menu_on_left_click(false)
-            .on_tray_icon_event(|tray, event| {
-                if matches!(
-                    event,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                ) {
-                    restore(tray.app_handle());
-                }
-            })
             .build(app)
             .map_err(|_| "tray-create")?;
         #[cfg(feature = "desktop-test")]
@@ -229,12 +279,12 @@ fn set_tray(app: &AppHandle, enabled: bool) -> HostResult {
             return Err("tray-hide");
         }
         drop(tray);
-    } else {
+    } else if target == Tray::Absent {
         app.remove_tray_by_id(TRAY).ok_or("tray-remove")?;
     }
     let mut shell = host.shell.lock().map_err(|_| "shell-state")?;
-    shell.tray = enabled;
-    let quit = !enabled && shell.phase == Phase::Open && shell.window.is_none();
+    shell.tray = target;
+    let quit = target == Tray::Absent && shell.phase == Phase::Open && shell.window.is_none();
     drop(shell);
     if quit {
         request_exit(app, 0);
@@ -246,7 +296,7 @@ fn handle_window_event(app: &AppHandle, label: &str, event: WindowEvent) {
     let host = app.state::<Host>();
     match event {
         WindowEvent::CloseRequested { api, .. } => {
-            let (tray_close, session) = {
+            let (phase, tray, session) = {
                 let Ok(shell) = host.shell.lock() else { return };
                 let Some(session) = shell.window.as_ref().filter(|window| window.label == label)
                 else {
@@ -256,14 +306,17 @@ fn handle_window_event(app: &AppHandle, label: &str, event: WindowEvent) {
                     return;
                 }
                 api.prevent_close();
-                (shell.phase == Phase::Open && shell.tray, session.clone())
+                (shell.phase, shell.tray, session.clone())
             };
-            if tray_close {
-                #[cfg(feature = "desktop-test")]
-                if let Err(stage) = diagnostics::close_requested(&host.diagnostics) {
+            let tray_close = phase == Phase::Open && tray.close_to_tray();
+            #[cfg(feature = "desktop-test")]
+            if phase == Phase::Open {
+                if let Err(stage) = diagnostics::close_requested(&host.diagnostics, tray_close) {
                     desktop_error(app, stage);
                     return;
                 }
+            }
+            if tray_close {
                 session.lifetime.cancel();
                 let result = app
                     .get_webview_window(label)
@@ -277,15 +330,18 @@ fn handle_window_event(app: &AppHandle, label: &str, event: WindowEvent) {
             }
         }
         WindowEvent::Destroyed if clear_window(&host, label) => {
+            let tray = {
+                let Ok(shell) = host.shell.lock() else { return };
+                if shell.phase != Phase::Open {
+                    return;
+                }
+                shell.tray
+            };
             #[cfg(feature = "desktop-test")]
             if let Err(stage) = diagnostics::closed(app, &host.diagnostics) {
                 desktop_error(app, stage);
             }
-            let headless = host
-                .shell
-                .lock()
-                .is_ok_and(|shell| shell.phase == Phase::Open && !shell.tray);
-            if headless {
+            if tray == Tray::Absent {
                 request_exit(app, 0);
             }
         }
@@ -459,7 +515,10 @@ fn initialized(app: &AppHandle, result: Api<()>) {
         if shell.phase != Phase::Starting {
             return;
         }
-        shell.phase = Phase::Open;
+        if result.is_err() {
+            // With no service to boot, shutdown must no longer wait for it.
+            shell.phase = Phase::Open;
+        }
         shell.exit_requested
     };
     if let Err(fault) = result {
@@ -484,12 +543,36 @@ fn initialized(app: &AppHandle, result: Api<()>) {
         desktop_error(app, stage);
         return;
     }
+    let Some(service) = host.service.get() else {
+        desktop_error(app, "service-state");
+        return;
+    };
+    let (close_to_tray, start_hidden) = service.tray_preferences();
+    if start_hidden && !close_to_tray {
+        // A failed install leaves the tray absent, so startup opens the window.
+        let _ = set_tray(app, Tray::Startup);
+    }
+    let startup = {
+        let Ok(mut shell) = host.shell.lock() else {
+            return;
+        };
+        if shell.phase != Phase::Starting {
+            return;
+        }
+        shell.complete_startup(start_hidden)
+    };
+    if let Startup::Exit(code) = startup {
+        request_exit(app, code);
+        return;
+    }
     #[cfg(feature = "desktop-test")]
     if let Err(stage) = diagnostics::start(app, &host.diagnostics) {
         desktop_error(app, stage);
         return;
     }
-    restore(app);
+    if startup == Startup::Show {
+        restore(app);
+    }
 }
 
 fn initialize(app: &AppHandle, root: PathBuf) {
@@ -550,12 +633,6 @@ fn launch() -> HostResult {
         let _ = app.run_on_main_thread(move || restore(&handle));
     }));
     let app = builder
-        // Register once. Recreating the icon must not accumulate global menu listeners.
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            SHOW => restore(app),
-            QUIT => request_exit(app, 0),
-            _ => {}
-        })
         .invoke_handler(bridge::handler())
         .setup(move |app| {
             #[cfg(not(feature = "desktop-test"))]
@@ -563,14 +640,7 @@ fn launch() -> HostResult {
             app.manage(Host {
                 service: OnceLock::new(),
                 profile: base.join("webview"),
-                shell: Mutex::new(Shell {
-                    phase: Phase::Starting,
-                    window: None,
-                    generation: 0,
-                    tray: false,
-                    exit_requested: None,
-                    scheduler: None,
-                }),
+                shell: Mutex::new(Shell::starting()),
                 #[cfg(feature = "desktop-test")]
                 diagnostics: Arc::new(diagnostics),
             });
@@ -580,6 +650,28 @@ fn launch() -> HostResult {
         .build(tauri::generate_context!())
         .map_err(|_| "app-build")?;
     app.run(|app, event| match event {
+        // Restoring can remove the startup icon. Handle events without a tray
+        // handle from the icon's own callback.
+        RunEvent::MenuEvent(event) => match event.id().as_ref() {
+            SHOW => restore(app),
+            QUIT => request_exit(app, 0),
+            _ => {}
+        },
+        RunEvent::TrayIconEvent(event) if event.id().as_ref() == TRAY => {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                restore(app);
+            }
+        }
         RunEvent::ExitRequested { code, api, .. } => {
             let exiting = app
                 .state::<Host>()
@@ -619,5 +711,59 @@ pub fn main() {
             },
         );
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_keeps_hidden_and_close_preferences_independent() {
+        for (start_hidden, tray, expected_startup, close_to_tray) in [
+            (false, Tray::Absent, Startup::Show, false),
+            (false, Tray::OnClose, Startup::Show, true),
+            (true, Tray::Startup, Startup::Hidden, false),
+            (true, Tray::OnClose, Startup::Hidden, true),
+        ] {
+            let mut shell = Shell::starting();
+            shell.tray = tray;
+            assert_eq!(shell.complete_startup(start_hidden), expected_startup);
+            assert_eq!(shell.tray.close_to_tray(), close_to_tray);
+            assert!(shell.window.is_none());
+            assert_eq!(shell.generation, 0);
+        }
+    }
+
+    #[test]
+    fn startup_without_a_tray_shows_the_window_even_when_hidden_is_requested() {
+        let mut shell = Shell::starting();
+        assert_eq!(shell.complete_startup(true), Startup::Show);
+        assert!(!shell.tray.close_to_tray());
+    }
+
+    #[test]
+    fn startup_coalesces_explicit_show_requests() {
+        for tray in [Tray::Startup, Tray::OnClose] {
+            let mut shell = Shell::starting();
+            shell.tray = tray;
+            assert!(!shell.request_show());
+            assert!(!shell.request_show());
+            assert_eq!(shell.generation, 0);
+            assert_eq!(shell.complete_startup(true), Startup::Show);
+            assert!(shell.request_show());
+        }
+    }
+
+    #[test]
+    fn pending_exit_takes_precedence_over_show() {
+        let mut shell = Shell::starting();
+        shell.tray = Tray::Startup;
+        assert!(!shell.request_show());
+        shell.exit_requested = Some(1);
+        assert_eq!(shell.complete_startup(true), Startup::Exit(1));
+        assert_eq!(shell.generation, 0);
+        shell.phase = Phase::Stopping;
+        assert!(!shell.request_show());
     }
 }

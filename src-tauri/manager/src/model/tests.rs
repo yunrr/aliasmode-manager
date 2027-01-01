@@ -93,6 +93,7 @@ fn serde_rejects_wrong_shape_optional_null_and_missing_nullable_fields() {
         json!({"closeToTray": false}),
         json!({"core": null}),
         json!({"core": null, "closeToTray": null}),
+        json!({"core": null, "closeToTray": false, "start_hidden": false}),
         json!({"core": {"path": "synthetic.exe", "sha256": "0".repeat(64), "other": true}, "closeToTray": false}),
     ] {
         assert!(serde_json::from_value::<Preferences>(prefs).is_err());
@@ -253,7 +254,8 @@ fn validates_preferences_and_serializes_only_safe_fault_fields() {
         let core = TrustedCore { path, sha256 };
         assert!(validate_preferences(&Preferences {
             core: Some(core),
-            close_to_tray: true
+            close_to_tray: true,
+            start_hidden: false,
         })
         .is_err());
     }
@@ -262,6 +264,30 @@ fn validates_preferences_and_serializes_only_safe_fault_fields() {
         == json!({"code": "SUBSCRIPTION_FETCH", "stage": "subscription", "retryable": true})));
     assert!(serde_json::to_value(Fault::new("OUTSIDE_CONTRACT", "ipc")).is_err());
     assert!(serde_json::to_value(Fault::new("CANCELLED", "unknown")).is_err());
+}
+
+#[test]
+fn start_hidden_preserves_legacy_preferences_bytes_and_requires_a_boolean() {
+    let legacy = r#"{"core":null,"closeToTray":true}"#;
+    let prefs: Preferences = serde_json::from_str(legacy).unwrap();
+    assert!(prefs.close_to_tray);
+    assert!(!prefs.start_hidden);
+    assert_eq!(serde_json::to_string(&prefs).unwrap(), legacy);
+
+    let explicit_false = r#"{"core":null,"closeToTray":true,"startHidden":false}"#;
+    let prefs: Preferences = serde_json::from_str(explicit_false).unwrap();
+    assert!(!prefs.start_hidden);
+    assert_eq!(serde_json::to_string(&prefs).unwrap(), legacy);
+
+    let opt_in = r#"{"core":null,"closeToTray":true,"startHidden":true}"#;
+    let prefs: Preferences = serde_json::from_str(opt_in).unwrap();
+    assert!(prefs.start_hidden);
+    assert_eq!(serde_json::to_string(&prefs).unwrap(), opt_in);
+
+    for invalid in [Value::Null, json!(1), json!("false"), json!([]), json!({})] {
+        let prefs = json!({"core": null, "closeToTray": true, "startHidden": invalid});
+        assert!(serde_json::from_value::<Preferences>(prefs).is_err());
+    }
 }
 
 #[test]
@@ -282,6 +308,10 @@ fn validates_every_manager_request_and_rejects_extra_fields() {
         (
             "manageStandalone",
             json!({"action": "setTray", "enabled": false}),
+        ),
+        (
+            "manageStandalone",
+            json!({"action": "setStartHidden", "enabled": true}),
         ),
         (
             "saveBinding",
@@ -350,6 +380,26 @@ fn validates_every_manager_request_and_rejects_extra_fields() {
         assert!(validate_request(method, &Value::Null).is_err(), "{method}");
     }
     assert!(validate_request("get_state", &json!({})).is_err());
+}
+
+#[test]
+fn set_start_hidden_rejects_missing_non_boolean_and_versioned_requests() {
+    for request in [
+        json!({"action": "setStartHidden"}),
+        json!({"action": "setStartHidden", "enabled": null}),
+        json!({"action": "setStartHidden", "enabled": 1}),
+        json!({"action": "setStartHidden", "enabled": "false"}),
+        json!({"action": "setStartHidden", "enabled": true, "expectedRevision": 0}),
+        json!({"action": "setStartHidden", "enabled": true, "closeToTray": true}),
+        json!({"action": "setTray", "enabled": true, "startHidden": true}),
+    ] {
+        assert_eq!(
+            validate_request("manageStandalone", &request)
+                .unwrap_err()
+                .code,
+            "INVALID_REQUEST"
+        );
+    }
 }
 
 #[test]

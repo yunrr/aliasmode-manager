@@ -74,6 +74,7 @@ fn fixture(revision: u64) -> (State, Preferences) {
             sha256: "c".repeat(64),
         }),
         close_to_tray: true,
+        start_hidden: false,
     };
     (state, prefs)
 }
@@ -119,6 +120,28 @@ fn import_is_a_single_encrypted_pair_and_retries_without_rewriting() {
             b"outside the store"
         );
     }
+}
+
+#[test]
+fn old_encrypted_pair_without_start_hidden_reopens_and_accepts_an_opt_in() {
+    let dir = sandbox();
+    let path = pair_path(dir.path());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let plaintext = br#"{"version":1,"imported":false,"state":{"schemaVersion":2,"revision":19,"sources":[],"nodes":[],"portBindings":[]},"preferences":{"core":null,"closeToTray":true}}"#;
+    let encrypted = windows::dpapi(plaintext, true).unwrap();
+    fs::write(&path, encrypted.bytes()).unwrap();
+
+    let store = Store::open(dir.path()).unwrap();
+    let (state, mut prefs) = store.read().unwrap();
+    assert_eq!(state.revision, 19);
+    assert!(prefs.close_to_tray);
+    assert!(!prefs.start_hidden);
+    assert_eq!(fs::read(&path).unwrap().as_slice(), encrypted.bytes());
+
+    prefs.start_hidden = true;
+    store.commit(19, &state, &prefs).unwrap();
+    drop(store);
+    assert!(Store::open(dir.path()).unwrap().read().unwrap() == (state, prefs));
 }
 
 #[test]

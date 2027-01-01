@@ -6,7 +6,10 @@ import { tauriManagerApi } from './adapter'
 import { WindowControls } from './WindowControls'
 import './window.css'
 
-const adapter = createDesktopAdapter(tauriManagerApi)
+const adapter = {
+  ...createDesktopAdapter(tauriManagerApi),
+  setStartHidden: (enabled: boolean) => tauriManagerApi.manageStandalone({ action: 'setStartHidden', enabled }),
+}
 
 export function TauriEntry() {
   if (!isTauri()) return <DesktopUnavailable />

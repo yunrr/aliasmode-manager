@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import { ManagerView } from '../../../src/renderer/App'
+import { RendererEntry } from '../../../src/renderer/Entry'
 import { createDemoAdapter, createDemoState } from '../../../src/renderer/demo'
 import { safeError, type ApiResult, type BindingMutationDto, type StandaloneStatus } from '../../../src/shared/contracts'
 
@@ -24,6 +25,19 @@ function fakeBridge() {
 }
 
 describe('independent port controls', () => {
+  it('keeps the startup switch out of the Electron settings entry', async () => {
+    const adapter = fakeBridge()
+    vi.stubGlobal('managerApi', adapter)
+    try {
+      render(<RendererEntry />)
+      fireEvent.click(nav('设置'))
+      const tray = await settings().findByRole('switch', { name: '关闭窗口到托盘' })
+      await waitFor(() => expect(tray).toBeEnabled())
+      expect(settings().getAllByRole('switch')).toEqual([tray])
+      expect(settings().queryByText('启动时不显示界面')).not.toBeInTheDocument()
+      expect(adapter.manageStandalone).not.toHaveBeenCalled()
+    } finally { vi.unstubAllGlobals() }
+  })
   it('shows loading independently; status errors hide unsafe details, gate Ping, and allow read-only retry', async () => {
     const adapter = fakeBridge()
     const awaiting = deferred()
@@ -87,6 +101,7 @@ describe('independent port controls', () => {
     await user.click(await screen.findByRole('button', { name: '删除端口 10811' }))
     await user.click(dialog().getByRole('button', { name: '确认删除草稿' }))
     await user.click(nav('设置'))
+    expect(settings().queryByRole('switch', { name: '启动时不显示界面' })).not.toBeInTheDocument()
     await user.click(settings().getByRole('button', { name: '模拟选择内核' }))
     await runtime().findByText('模拟 · 正在监听')
     expect(adapter.manageStandalone).toHaveBeenLastCalledWith({ action: 'chooseCore', expectedRevision: 13 })

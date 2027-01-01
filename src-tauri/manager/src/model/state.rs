@@ -116,6 +116,13 @@ pub struct Preferences {
     #[serde(deserialize_with = "Option::deserialize")]
     pub core: Option<TrustedCore>,
     pub close_to_tray: bool,
+    // Keep the serialized legacy pair (and its digest) stable when disabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub start_hidden: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

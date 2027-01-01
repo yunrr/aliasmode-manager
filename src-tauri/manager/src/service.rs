@@ -265,6 +265,14 @@ impl Manager {
         self.runtime.lock().unwrap().tray_enabled
     }
 
+    pub fn tray_preferences(&self) -> (bool, bool) {
+        let snapshot = self.snapshot();
+        (
+            snapshot.preferences.close_to_tray,
+            snapshot.preferences.start_hidden,
+        )
+    }
+
     fn check_open(&self) -> Api<()> {
         if self.control.lock().unwrap().phase != Phase::Open {
             return Err(NOT_READY);

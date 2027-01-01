@@ -68,7 +68,9 @@ fn standalone(request: &Value) -> bool {
     match request.get("action").and_then(Value::as_str) {
         Some("chooseCore" | "restart") => fields(request, &[action, REVISION], &[]),
         Some("stop" | "forgetCore") => fields(request, &[action], &[]),
-        Some("setTray") => fields(request, &[action, ("enabled", Value::is_boolean)], &[]),
+        Some("setTray" | "setStartHidden") => {
+            fields(request, &[action, ("enabled", Value::is_boolean)], &[])
+        }
         _ => false,
     }
 }

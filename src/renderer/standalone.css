@@ -55,7 +55,8 @@
   gap: var(--space-4);
   padding: var(--space-3) 0;
 }
-.standalone-setting-row + .standalone-setting-row { border-top: 1px solid var(--line); padding-bottom: 0; }
+.standalone-setting-row + .standalone-setting-row { border-top: 1px solid var(--line); }
+.standalone-setting-row:last-child { padding-bottom: 0; }
 .standalone-settings h3 { font-size: var(--font-base); margin-bottom: var(--space-1); }
 .standalone-settings .standalone-demo { color: var(--blue); }
 .standalone-switch { justify-self: start; }
