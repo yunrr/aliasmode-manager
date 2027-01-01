@@ -47,6 +47,8 @@ enum Step {
     Opening,
     Ready,
     Scaling,
+    Minimizing,
+    AwaitingClose,
     Closing,
     Tray,
     Quit,
@@ -228,7 +230,6 @@ pub(super) fn window_builder<'a>(
     let script = include_str!("diagnostics.js");
     let run = run.clone();
     builder
-        .decorations(false)
         .visible(false)
         .focused(false)
         .focusable(false)
@@ -280,6 +281,71 @@ fn marker(text: &str) -> HostResult {
         .map_err(|_| "stdout")
 }
 
+fn click_close(window: &WebviewWindow) -> HostResult {
+    window
+        .eval("window.dispatchEvent(new Event('manager-smoke-close'))")
+        .map_err(|_| "close-probe")
+}
+
+fn probe_minimize(window: &WebviewWindow) -> HostResult {
+    if window.is_minimized().map_err(|_| "minimize-state")? {
+        return Err("minimize-initial-state");
+    }
+    window
+        .eval("window.dispatchEvent(new Event('manager-smoke-minimize'))")
+        .map_err(|_| "minimize-probe")?;
+    let window = window.clone();
+    thread::Builder::new()
+        .name("desktop-smoke-minimize".into())
+        .spawn(move || {
+            // A minimized WebView can suspend script execution. Observe the native
+            // state from the host before restoring the transparent diagnostic window.
+            let result = wait_for_minimize(&window);
+            let handle = window.app_handle().clone();
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if let Err(stage) = result.and_then(|()| restore_after_minimize(&window)) {
+                    desktop_error(&app, stage);
+                }
+            });
+        })
+        .map_err(|_| "minimize-observer")?;
+    Ok(())
+}
+
+fn wait_for_minimize(window: &WebviewWindow) -> HostResult {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if window.is_minimized().map_err(|_| "minimize-state")? {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err("minimize-timeout")
+}
+
+fn restore_after_minimize(window: &WebviewWindow) -> HostResult {
+    let host = window.state::<Host>();
+    host.session(window.label())
+        .map_err(|_| "restore-session")?;
+    let mut protocol = host
+        .diagnostics
+        .protocol
+        .lock()
+        .map_err(|_| "protocol-state")?;
+    if protocol.step != Step::Minimizing || protocol.opened != 2 {
+        return Err("restore-state");
+    }
+    protocol.step = Step::AwaitingClose;
+    drop(protocol);
+    let hwnd = window.hwnd().map_err(|_| "window-handle")?.0;
+    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    if window.is_minimized().map_err(|_| "minimize-state")? {
+        return Err("restore-minimized");
+    }
+    click_close(window)
+}
+
 fn report(window: &WebviewWindow, run: &Run, message: &str) -> HostResult {
     let app = window.app_handle();
     let host = app.state::<Host>();
@@ -288,10 +354,13 @@ fn report(window: &WebviewWindow, run: &Run, message: &str) -> HostResult {
         return Err("report-origin");
     }
     let mut protocol = run.protocol.lock().map_err(|_| "protocol-state")?;
+    if message == "controls-failed" {
+        return Err("renderer-window-controls");
+    }
     if message == "scaled" && protocol.step == Step::Scaling && protocol.opened == 1 {
-        protocol.step = Step::Closing;
+        protocol.step = Step::AwaitingClose;
         drop(protocol);
-        return window.close().map_err(|_| "window-close");
+        return click_close(window);
     }
     if message != "ready:1280:800" || protocol.step != Step::Opening {
         return Err("renderer-probe");
@@ -309,9 +378,20 @@ fn report(window: &WebviewWindow, run: &Run, message: &str) -> HostResult {
             .eval("window.dispatchEvent(new Event('manager-smoke-scale'))")
             .map_err(|_| "zoom-probe");
     }
-    protocol.step = Step::Closing;
+    protocol.step = Step::Minimizing;
     drop(protocol);
-    window.close().map_err(|_| "window-close")
+    probe_minimize(window)
+}
+
+pub(super) fn close_requested(run: &Run) -> HostResult {
+    if run.mode == Mode::Smoke {
+        let mut protocol = run.protocol.lock().map_err(|_| "protocol-state")?;
+        if protocol.step != Step::AwaitingClose {
+            return Err("close-request-state");
+        }
+        protocol.step = Step::Closing;
+    }
+    Ok(())
 }
 
 pub(super) fn closed(app: &AppHandle, run: &Run) -> HostResult {

@@ -211,21 +211,31 @@ function verifyNsis(command, file, expected, options) {
   assertIdentical(packedApp, expected, 'NSIS 内的主程序')
 }
 
-function publishCandidate(files) {
+export function candidateArtifacts(directory, { appBytes, setupName, setupBytes, importerBytes }) {
+  return [
+    [join(directory, 'AliasMode-Manager-x64-portable.exe'), appBytes],
+    [join(directory, setupName), setupBytes],
+    [join(directory, `${importer}.exe`), importerBytes],
+  ]
+}
+
+function publishCandidate(artifacts) {
   ensureDirectory(candidateRoot)
   const id = randomUUID()
   const staging = join(candidateRoot, `.pending-${id}`)
   const output = join(candidateRoot, id)
+  const files = candidateArtifacts(output, artifacts)
   mkdirSync(staging)
-  for (const [name, bytes] of files) {
+  for (const [destination, bytes] of files) {
+    const name = basename(destination)
     const file = join(staging, name)
     writeFileSync(file, bytes, { flag: 'wx' })
     assertIdentical(readArtifact(file), bytes, name)
   }
   renameSync(staging, output)
-  for (const [name, bytes] of files) {
+  for (const [destination, bytes] of files) {
     const digest = createHash('sha256').update(bytes).digest('hex')
-    console.log(`${digest}  ${relative(root, join(output, name))}`)
+    console.log(`${digest}  ${relative(root, destination)}`)
   }
 }
 
@@ -264,7 +274,7 @@ function main(args) {
   assertIdentical(readArtifact(join(release, binName)), appBytes, 'Tauri 打包后的主程序')
   verifyNsis(sevenZip, setupPath, appBytes, options)
   assertIdentical(readArtifact(setupPath), setupBytes, '核验后的 NSIS 安装器')
-  publishCandidate([[binName, appBytes], [setupName, setupBytes], [`${importer}.exe`, importerBytes]])
+  publishCandidate({ appBytes, setupName, setupBytes, importerBytes })
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

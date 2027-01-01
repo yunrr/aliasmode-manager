@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import test from 'node:test'
 import {
-  appEntry, assertPrivate, assertWindowsX64, buildEnvironment, pathRemaps, selectInstaller,
+  appEntry, assertPrivate, assertWindowsX64, buildEnvironment, candidateArtifacts, pathRemaps, selectInstaller,
 } from '../../../scripts/rust/package.mjs'
 
 const profile = 'C:\\SyntheticUser\\Profile'
@@ -95,6 +96,20 @@ test('installer selection requires one x64 current-version output', () => {
   assert.throws(() => selectInstaller([stale], '0.1.0'))
   assert.throws(() => selectInstaller([stale, current], '0.1.0'))
   assert.throws(() => selectInstaller([current.replace('x64', 'arm64')], '0.1.0'))
+})
+
+test('candidate publication maps the portable name, installer and standalone importer to their build bytes', () => {
+  const directory = join('.validation', 'rust-candidate', 'fixture-batch')
+  const setupName = 'AliasMode Manager Rust_0.1.0_x64-setup.exe'
+  const appBytes = Buffer.from([0x01, 0x00])
+  const setupBytes = Buffer.from([0x02, 0x00])
+  const importerBytes = Buffer.from([0x03, 0x00])
+
+  assert.deepEqual(candidateArtifacts(directory, { appBytes, setupName, setupBytes, importerBytes }), [
+    [join(directory, 'AliasMode-Manager-x64-portable.exe'), appBytes],
+    [join(directory, setupName), setupBytes],
+    [join(directory, 'import-legacy.exe'), importerBytes],
+  ])
 })
 
 test('NSIS inspection finds the sole main executable and rejects bundled helpers', () => {

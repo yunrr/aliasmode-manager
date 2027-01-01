@@ -181,7 +181,7 @@ pub(super) fn choose_core(cancel: &Cancel) -> Api<Option<TrustedCore>> {
         candidate.path, candidate.sha256
     );
     if !origin.dialog(cancel, STAGE, move |_, owner| {
-        confirm(owner, "AliasMode Manager Rust · 内核信任", &text, STAGE)
+        confirm(owner, &format!("{TITLE} · 内核信任"), &text, STAGE)
     })? {
         return Ok(None);
     }
@@ -198,7 +198,7 @@ pub(super) fn choose_core(cancel: &Cancel) -> Api<Option<TrustedCore>> {
 pub(super) fn confirm_subscription_node(cancel: &Cancel) -> Api<bool> {
     const STAGE: &str = "subscription";
     Origin::current(cancel, STAGE)?.dialog(cancel, STAGE, |_, owner| {
-        confirm(owner, "AliasMode Manager Rust · 订阅下载", "确认使用已选节点拉取本次订阅？\n\n将启动已信任的临时独立内核，通过本地临时端口下载，可能消耗流量。正在运行的端口保持不变，失败时本次下载会终止。", STAGE)
+        confirm(owner, &format!("{TITLE} · 订阅下载"), "确认使用已选节点拉取本次订阅？\n\n将启动已信任的临时独立内核，通过本地临时端口下载，可能消耗流量。正在运行的端口保持不变，失败时本次下载会终止。", STAGE)
     })
 }
 

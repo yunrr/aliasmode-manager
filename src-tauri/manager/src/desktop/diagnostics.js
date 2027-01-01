@@ -86,25 +86,107 @@
     }
   }
 
+  const control = label => document.querySelector(`.topbar button[aria-label="${label}"]`)
+
+  function hitAtCenter(element) {
+    const { left, top, width, height } = element.getBoundingClientRect()
+    check(width > 0 && height > 0)
+    return document.elementFromPoint(left + width / 2, top + height / 2)
+  }
+
+  function clickable(button) {
+    check(button && !button.disabled && button.contains(hitAtCenter(button)))
+    return button
+  }
+
+  function visibleControl(label) {
+    return clickable(control(label))
+  }
+
+  function checkWindowControls(maximizeLabel = '最大化') {
+    visibleControl('最小化')
+    visibleControl(maximizeLabel)
+    visibleControl('关闭窗口')
+  }
+
+  function isMaximized() {
+    const ipc = window.__TAURI_INTERNALS__
+    return ipc.invoke('plugin:window|is_maximized', { label: ipc.metadata.currentWindow.label })
+  }
+
+  async function toggleMaximize(label, maximized) {
+    visibleControl(label).click()
+    const nextLabel = maximized ? '还原' : '最大化'
+    // Wait for both the native state and the button's accessible label to update.
+    while ((await isMaximized()) !== maximized || !control(nextLabel)?.matches(':enabled')) await frame()
+    await twoFrames()
+    visibleControl(nextLabel)
+  }
+
+  async function exerciseModalWindowControls() {
+    const opener = clickable([...document.querySelectorAll('#main-content .page-heading button')]
+      .find(button => button.textContent.trim() === '添加端口'))
+    opener.focus({ preventScroll: true })
+    // Even an inactive WebView may track DOM focus. Never activate the test window.
+    const tracksFocus = document.activeElement === opener
+    check(tracksFocus || !document.hasFocus())
+    opener.click()
+    await twoFrames()
+
+    const dialog = document.querySelector('[role="dialog"][data-state="open"]')
+    const overlay = document.querySelector('.dialog-overlay[data-state="open"]')
+    check(dialog?.querySelector('h2')?.textContent === '添加一个端口' && overlay)
+    check(overlay.contains(hitAtCenter(opener)))
+    if (tracksFocus) check(dialog.contains(document.activeElement))
+
+    const dialogClose = () => clickable(dialog.querySelector('button[aria-label="关闭对话框"]'))
+    dialogClose()
+    checkWindowControls()
+    await toggleMaximize('最大化', true)
+    dialogClose()
+    checkWindowControls('还原')
+    await toggleMaximize('还原', false)
+    dialogClose().click()
+
+    while (dialog.isConnected || overlay.isConnected) await frame()
+    await twoFrames()
+    clickable(opener)
+    if (tracksFocus) check(document.activeElement === opener)
+  }
+
+  function onSmokeEvent(name, action) {
+    window.addEventListener(`manager-smoke-${name}`, () => {
+      void Promise.resolve().then(action).catch(() => report('controls-failed'))
+    }, { once: true })
+  }
+
   async function ready() {
     await waitForPort()
     await twoFrames()
     if (isSmoke) {
+      checkWindowControls()
       await bridge()
+      onSmokeEvent('close', async () => {
+        await twoFrames()
+        visibleControl('关闭窗口').click()
+      })
       if (firstWindow) {
         const initial = devicePixelRatio
-        window.addEventListener('manager-smoke-scale', () => {
-          void (async () => {
-            while (devicePixelRatio === initial) await frame()
-            check(Math.abs(devicePixelRatio / initial - 1.25) < 0.03)
-            await twoFrames()
-            clearTimeout(deadline)
-            report('scaled')
-          })().catch(() => report('failed'))
-        }, { once: true })
+        onSmokeEvent('scale', async () => {
+          while (devicePixelRatio === initial) await frame()
+          check(Math.abs(devicePixelRatio / initial - 1.25) < 0.03)
+          await twoFrames()
+          checkWindowControls()
+          check((await isMaximized()) === false)
+          await exerciseModalWindowControls()
+          report('scaled')
+        })
+      } else {
+        onSmokeEvent('minimize', () => visibleControl('最小化').click())
       }
+    } else {
+      clearTimeout(deadline)
     }
-    if (!isSmoke || !firstWindow) clearTimeout(deadline)
     report(`ready:${innerWidth}:${innerHeight}`)
   }
 

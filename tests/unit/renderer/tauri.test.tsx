@@ -1,5 +1,7 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TauriEntry } from '../../../src/renderer/tauri/Entry'
 import { tauriManagerApi as api } from '../../../src/renderer/tauri/adapter'
@@ -12,6 +14,15 @@ vi.mock('@tauri-apps/api/core', () => ({
     constructor(public onmessage: (payload: T) => void) {}
   },
 }))
+
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: vi.fn() }))
+
+const desktopWindow = {
+  minimize: vi.fn<() => Promise<void>>(),
+  toggleMaximize: vi.fn<() => Promise<void>>(),
+  isMaximized: vi.fn<() => Promise<boolean>>(),
+  close: vi.fn<() => Promise<void>>(),
+}
 
 const ipc = vi.mocked(invoke)
 const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -29,10 +40,10 @@ const invalidRequest = { ok: false, error: safeError('INVALID_REQUEST', 'validat
 const invalidReply = { ok: false, error: safeError('INTERNAL_ERROR', 'ipc', '') }
 const ok = <T,>(value: T) => ({ ok: true, value })
 
-function deferred() {
-  let resolve!: (value: unknown) => void
+function deferred<T = unknown>() {
+  let resolve!: (value: T) => void
   let reject!: (reason: unknown) => void
-  const promise = new Promise<unknown>((done, fail) => { resolve = done; reject = fail })
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
   return { promise, resolve, reject }
 }
 
@@ -45,6 +56,11 @@ function channelFor(callIndex: number) {
 beforeEach(() => {
   ipc.mockReset()
   vi.mocked(isTauri).mockReset().mockReturnValue(true)
+  vi.mocked(getCurrentWindow, { partial: true }).mockReset().mockReturnValue(desktopWindow)
+  desktopWindow.minimize.mockReset().mockResolvedValue(undefined)
+  desktopWindow.toggleMaximize.mockReset().mockResolvedValue(undefined)
+  desktopWindow.isMaximized.mockReset().mockResolvedValue(false)
+  desktopWindow.close.mockReset().mockResolvedValue(undefined)
 })
 
 describe('Tauri Manager API', () => {
@@ -243,7 +259,78 @@ describe('Tauri production entry', () => {
     vi.mocked(isTauri).mockReturnValue(false)
     render(<TauriEntry />)
     expect(screen.getByRole('heading', { name: '桌面接口不可用' })).toBeVisible()
+    expect(screen.queryByRole('group', { name: '窗口控制' })).not.toBeInTheDocument()
+    expect(getCurrentWindow).not.toHaveBeenCalled()
     expect(ipc).not.toHaveBeenCalled()
+  })
+
+  it('places keyboard-operable native controls beside the draggable workspace header', async () => {
+    const user = userEvent.setup()
+    ipc.mockReturnValue(new Promise(() => {}))
+    desktopWindow.isMaximized.mockResolvedValueOnce(true)
+    render(<TauriEntry />)
+
+    const group = within(screen.getByRole('group', { name: '窗口控制' }))
+    const minimize = group.getByRole('button', { name: '最小化' })
+    const restore = await group.findByRole('button', { name: '还原' })
+    const close = group.getByRole('button', { name: '关闭窗口' })
+    const header = screen.getByRole('banner')
+    expect(header).toHaveClass('topbar')
+    expect(header).toContainElement(minimize)
+    expect(header).toContainElement(close)
+    expect(header).toHaveTextContent('桌面 · 独立运行')
+    const dragRegion = within(header).getByText('端口分配').closest('[data-tauri-drag-region]')
+    expect(dragRegion).toBeInTheDocument()
+    expect(dragRegion).not.toContainElement(minimize)
+    expect(dragRegion?.querySelector('button, a, [tabindex]')).toBeNull()
+
+    minimize.focus()
+    await user.keyboard('{Enter}')
+    expect(desktopWindow.minimize).toHaveBeenCalledTimes(1)
+    await user.tab()
+    expect(restore).toHaveFocus()
+    await user.keyboard(' ')
+    expect(desktopWindow.toggleMaximize).toHaveBeenCalledTimes(1)
+    expect(await group.findByRole('button', { name: '最大化' })).toHaveFocus()
+    await user.tab()
+    expect(close).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(desktopWindow.close).toHaveBeenCalledTimes(1)
+  })
+
+  it('reconciles external resizes, ignores stale reads and removes the resize listener on unmount', async () => {
+    ipc.mockReturnValue(new Promise(() => {}))
+    const initialRead = deferred<boolean>()
+    desktopWindow.isMaximized.mockReturnValueOnce(initialRead.promise)
+    const { unmount } = render(<TauriEntry />)
+    desktopWindow.isMaximized.mockResolvedValueOnce(true)
+    fireEvent(window, new Event('resize'))
+    expect(await screen.findByRole('button', { name: '还原' })).toBeVisible()
+
+    await act(async () => initialRead.resolve(false))
+    expect(screen.getByRole('button', { name: '还原' })).toBeVisible()
+    fireEvent(window, new Event('resize'))
+    expect(await screen.findByRole('button', { name: '最大化' })).toBeVisible()
+    unmount()
+    const reads = desktopWindow.isMaximized.mock.calls.length
+    fireEvent(window, new Event('resize'))
+    expect(desktopWindow.isMaximized).toHaveBeenCalledTimes(reads)
+  })
+
+  it('handles rejected window calls and lets users retry', async () => {
+    ipc.mockReturnValue(new Promise(() => {}))
+    desktopWindow.isMaximized.mockRejectedValueOnce(new Error('private window diagnostic'))
+    desktopWindow.toggleMaximize.mockRejectedValueOnce(new Error('private window diagnostic'))
+    render(<TauriEntry />)
+    const group = within(screen.getByRole('group', { name: '窗口控制' }))
+    fireEvent.click(group.getByRole('button', { name: '最大化' }))
+    expect(await group.findByText('窗口操作失败')).toBeVisible()
+    expect(group.queryByText('private window diagnostic')).not.toBeInTheDocument()
+
+    desktopWindow.isMaximized.mockResolvedValueOnce(true)
+    fireEvent.click(group.getByRole('button', { name: '最大化' }))
+    expect(await group.findByRole('button', { name: '还原' })).toBeVisible()
+    expect(group.getByRole('status')).toBeEmptyDOMElement()
   })
 
   it('reuses accessible loading, safe error, empty, disabled and deferred success states', async () => {
@@ -264,8 +351,11 @@ describe('Tauri production entry', () => {
     const add = screen.getByRole('button', { name: '添加端口' })
     expect(screen.getByRole('region', { name: '正在载入工作空间' })).toHaveAttribute('aria-busy', 'true')
     expect(add).toBeDisabled()
+    const windowClose = screen.getByRole('button', { name: '关闭窗口' })
+    expect(windowClose).toBeEnabled()
     await act(async () => firstRead.reject(new Error('private diagnostic')))
     expect(await screen.findByRole('alert')).toHaveTextContent('暂时无法载入')
+    expect(screen.getByRole('button', { name: '关闭窗口' })).toBe(windowClose)
     expect(screen.queryByText('private diagnostic')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '重新载入工作空间' }))
     expect(await screen.findByRole('heading', { name: '从第一个稳定端口开始' })).toBeVisible()

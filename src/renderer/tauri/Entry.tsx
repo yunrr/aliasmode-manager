@@ -3,10 +3,12 @@ import { DesktopUnavailable, ManagerView } from '../App'
 import { createDesktopAdapter } from '../adapter'
 import { desktopPingStorage } from '../ping-cache'
 import { tauriManagerApi } from './adapter'
+import { WindowControls } from './WindowControls'
+import './window.css'
 
 const adapter = createDesktopAdapter(tauriManagerApi)
 
 export function TauriEntry() {
   if (!isTauri()) return <DesktopUnavailable />
-  return <ManagerView adapter={adapter} mode="desktop" pingStorage={desktopPingStorage()} />
+  return <ManagerView adapter={adapter} mode="desktop" pingStorage={desktopPingStorage()} windowControls={<WindowControls />} />
 }

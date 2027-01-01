@@ -5,6 +5,12 @@
   "local": true,
   "platforms": ["windows"],
   "permissions": [
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize",
     "allow-get-state",
     "allow-get-standalone",
     "allow-manage-standalone",

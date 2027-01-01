@@ -22,7 +22,7 @@ mod bridge;
 mod diagnostics;
 mod platform;
 
-const TITLE: &str = "AliasMode Manager Rust";
+const TITLE: &str = "AliasMode Manager";
 const PAGE: &str = "https://tauri.localhost/";
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
@@ -133,6 +133,7 @@ fn show(app: &AppHandle) -> HostResult {
 
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
         .title(TITLE)
+        .decorations(false)
         .inner_size(f64::from(WIDTH), f64::from(HEIGHT))
         .min_inner_size(900.0, 620.0)
         .use_https_scheme(true)
@@ -258,6 +259,11 @@ fn handle_window_event(app: &AppHandle, label: &str, event: WindowEvent) {
                 (shell.phase == Phase::Open && shell.tray, session.clone())
             };
             if tray_close {
+                #[cfg(feature = "desktop-test")]
+                if let Err(stage) = diagnostics::close_requested(&host.diagnostics) {
+                    desktop_error(app, stage);
+                    return;
+                }
                 session.lifetime.cancel();
                 let result = app
                     .get_webview_window(label)
@@ -430,7 +436,7 @@ fn desktop_error(app: &AppHandle, stage: &'static str) {
         let text = match stage {
             "storage-read" => "无法读取 Rust 版应用数据。请检查读取权限及占用情况，然后重新启动。",
             "storage-protected" => "无法解密或校验 Rust 版应用数据。请保留原文件，然后使用原 Windows 账户或备份进行恢复。",
-            _ => "无法完成桌面操作。请重新启动 AliasMode Manager Rust。",
+            _ => "无法完成桌面操作。请重新启动 AliasMode Manager。",
         };
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -609,7 +615,7 @@ pub fn main() {
                     "需要预先安装 Microsoft Edge WebView2 Runtime。应用将退出。"
                 }
                 "runtime-overrides" => "检测到 WebView2 环境变量覆盖。请清除相关覆盖后重新启动。",
-                _ => "无法安全启动 AliasMode Manager Rust，应用将退出。",
+                _ => "无法安全启动 AliasMode Manager，应用将退出。",
             },
         );
         std::process::exit(1);

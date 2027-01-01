@@ -1,0 +1,169 @@
+:root:has(.topbar--window) {
+  --window-bar-height: 59px;
+  scroll-padding-block-start: calc(var(--window-bar-height) + 6px);
+}
+
+.topbar.topbar--window {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 5;
+  height: var(--window-bar-height);
+  gap: 0;
+  padding: 0;
+}
+
+/* Keep window chrome above the Radix overlay while the workspace stays masked. */
+:root:has(.dialog[data-state="open"]) .topbar--window {
+  z-index: 52;
+}
+
+/* Radix disables body pointer events while the dialog traps focus. */
+:root:has(.dialog[data-state="open"]) .topbar--window :is(.topbar-content, .window-button) {
+  pointer-events: auto;
+}
+
+:root:has(.topbar--window) .dialog {
+  top: calc(50% + var(--window-bar-height) / 2);
+  max-height: calc(100dvh - var(--window-bar-height) - 40px);
+}
+
+.topbar--window .topbar-content {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  align-self: stretch;
+  gap: 8px;
+  min-width: 0;
+  padding-inline: var(--workspace-gutter) 12px;
+  user-select: none;
+}
+
+/* Tauri checks the actual pointer target for the drag marker. */
+.topbar--window .topbar-content > * {
+  pointer-events: none;
+}
+
+.topbar--window .topbar-breadcrumb {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.topbar--window .demo-badge {
+  white-space: nowrap;
+}
+
+.window-controls {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  align-self: stretch;
+}
+
+.window-action-status {
+  align-self: center;
+  padding-inline-end: 8px;
+  color: var(--amber);
+  white-space: nowrap;
+}
+
+.window-action-status:empty {
+  position: absolute;
+}
+
+.window-button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 46px;
+  color: var(--text);
+}
+
+.window-button:hover {
+  background: color-mix(in srgb, var(--text) 8%, var(--surface));
+}
+
+.window-button:active {
+  background: color-mix(in srgb, var(--text) 14%, var(--surface));
+}
+
+.window-button--close:hover {
+  color: white;
+  background: #c42b1c;
+}
+
+.window-button--close:active {
+  color: white;
+  background: #ad2115;
+}
+
+.window-button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -4px;
+}
+
+.window-button--close:hover:focus-visible {
+  outline-color: currentColor;
+}
+
+.window-glyph {
+  position: relative;
+  width: 10px;
+  height: 10px;
+}
+
+.window-glyph--minimize::before,
+.window-glyph--close::before,
+.window-glyph--close::after,
+.window-glyph--restore::before,
+.window-glyph--restore::after {
+  position: absolute;
+  content: '';
+}
+
+.window-glyph--minimize::before,
+.window-glyph--close::before,
+.window-glyph--close::after {
+  inset: 50% 0 auto;
+  border-block-start: 1px solid;
+}
+
+.window-glyph--maximize {
+  border: 1px solid;
+}
+
+.window-glyph--restore::before {
+  inset: 2px 2px 0 0;
+  border: 1px solid;
+}
+
+.window-glyph--restore::after {
+  inset: 0 0 2px 2px;
+  border-block-start: 1px solid;
+  border-inline-end: 1px solid;
+}
+
+.window-glyph--close::before {
+  transform: rotate(45deg) scaleX(1.35);
+}
+
+.window-glyph--close::after {
+  transform: rotate(-45deg) scaleX(1.35);
+}
+
+@media (max-width: 760px) {
+  :root:has(.topbar--window) .picker-dialog {
+    max-height: calc(100dvh - var(--window-bar-height) - 20px);
+  }
+}
+
+@media (max-width: 480px) {
+  .topbar--window .topbar-content {
+    padding-inline-end: 6px;
+  }
+
+  .window-button {
+    width: 36px;
+  }
+}

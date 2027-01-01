@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Check, CircleAlert, FlaskConical, Layers3, Loader2, Monitor, Moon, Network, Rss, Settings2, ShieldCheck, Sun } from 'lucide-react'
 import { BindingGroupSchema, type ApiResult, type BindingDto, type BindingApplyDto, type BindingMutationDto, type ManagerStateDto, type SaveSubscriptionRequest, type SourceDto, type StandaloneCommand } from '../shared/contracts'
 import type { RendererAdapter, RunAction } from './adapter'
@@ -36,6 +36,7 @@ interface ManagerViewProps {
   pingStorage?: PingStorage
   scenario?: DemoScenario
   onScenarioChange?: (scenario: DemoScenario) => void
+  windowControls?: ReactNode
 }
 
 export function ManagerView(props: ManagerViewProps) {
@@ -72,7 +73,7 @@ function bindingApplyMessage(saved: string, receipt: BindingApplyDto) {
   }
 }
 
-function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenarioChange }: ManagerViewProps) {
+function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenarioChange, windowControls }: ManagerViewProps) {
   const synthetic = mode === 'synthetic'
   const bindingStorage = synthetic ? undefined : pingStorage
   const [state, setState] = useState<ManagerStateDto | null>(null)
@@ -378,7 +379,13 @@ function Workspace({ adapter, mode, pingStorage, scenario = 'normal', onScenario
       </div>
     </aside>
     <div className="main-shell">
-      <header className="topbar"><div>工作空间 <span>/</span> <strong>{currentPage.title}</strong></div><span className="demo-badge">{synthetic ? <FlaskConical size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}{synthetic ? '合成数据 · 交互预览' : '桌面 · 独立运行'}</span></header>
+      <header className={windowControls ? 'topbar topbar--window' : 'topbar'}>
+        <div className="topbar-content" data-tauri-drag-region={windowControls ? '' : undefined}>
+          <div className="topbar-breadcrumb">工作空间 <span>/</span> <strong>{currentPage.title}</strong></div>
+          <span className="demo-badge">{synthetic ? <FlaskConical size={13} aria-hidden="true" /> : <ShieldCheck size={13} aria-hidden="true" />}{synthetic ? '合成数据 · 交互预览' : '桌面 · 独立运行'}</span>
+        </div>
+        {windowControls}
+      </header>
       <main id="main-content" ref={main} tabIndex={-1}>
         {page === 'ports' && <PortHeading disabled={busy} reason={busy ? busyReason : undefined} onAdd={button => open({ kind: 'binding' }, button)} />}
         {page === 'subscriptions' && <SubscriptionHeading busy={subscriptionsBusy || applyPending || downloadBlocked} hasSources={!!state?.sources.length} onAdd={button => open({ kind: 'subscription' }, button)} onUpdate={() => updateSubscriptions()} />}
