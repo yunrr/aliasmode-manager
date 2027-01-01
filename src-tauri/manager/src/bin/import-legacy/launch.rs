@@ -1,16 +1,14 @@
 use super::cleanup::{status_message, Cleanup, MigrationError, ROLLBACK_ADVICE, ROLLBACK_CODE};
-use super::Result;
+use super::{embedded::RuntimeSource, Result};
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDCANCEL, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING,
     MB_YESNOCANCEL,
 };
 
 const USAGE: &str =
-    "USAGE: import-legacy --electron-dist <absolute-stock-electron-45.8.2-directory>";
-const SIDECAR: &str = "import-legacy-runtime";
+    "USAGE: import-legacy [--electron-dist <absolute-stock-electron-45.8.2-directory> | --verify-runtime]";
 const START_FLAGS: u32 = MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING;
 #[cfg(not(test))]
 const START_TEXT: &str = "要导入当前 Windows 用户的旧版 AliasMode Manager 配置吗？\n\n请先退出两个版本并断开网络。若可能需要回退，请先备份旧配置。导入并核验成功后，将另行询问是否删除本次导入的旧配置。";
@@ -19,6 +17,7 @@ const START_TEXT: &str = "要导入当前 Windows 用户的旧版 AliasMode Mana
 enum Launch {
     Gui,
     Cli(PathBuf),
+    VerifyRuntime,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,6 +43,9 @@ impl Launch {
                 }
                 Ok(Self::Cli(dist))
             }
+            Some(arg) if arg == OsStr::new("--verify-runtime") && args.next().is_none() => {
+                Ok(Self::VerifyRuntime)
+            }
             _ => Err(USAGE),
         }
     }
@@ -51,9 +53,13 @@ impl Launch {
     fn run(
         &self,
         confirm: impl FnOnce() -> i32,
-        current_exe: impl FnOnce() -> io::Result<PathBuf>,
-        migrate: impl FnOnce(&Path) -> MigrationResult,
+        migrate: impl FnOnce(RuntimeSource<'_>) -> MigrationResult,
     ) -> MigrationResult {
+        let source = match self {
+            Self::Gui => RuntimeSource::embedded(),
+            Self::Cli(dist) => RuntimeSource::Explicit(dist),
+            Self::VerifyRuntime => return Err(USAGE.into()),
+        };
         match confirm() {
             IDYES => (),
             IDNO | IDCANCEL => return Err("MIGRATION_CANCELLED".into()),
@@ -61,18 +67,7 @@ impl Launch {
             _ => return Err("MIGRATION_CANCELLED".into()),
         }
 
-        match self {
-            Self::Gui => {
-                let fault = "IMPORTER_PATH_UNAVAILABLE";
-                let exe = current_exe().map_err(|_| fault)?;
-                let directory = exe
-                    .parent()
-                    .filter(|path| path.is_absolute())
-                    .ok_or(fault)?;
-                migrate(&directory.join(SIDECAR))
-            }
-            Self::Cli(dist) => migrate(dist),
-        }
+        migrate(source)
     }
 }
 
@@ -134,10 +129,7 @@ fn gui_notice(result: &MigrationResult) -> Option<Notice> {
 fn failure_message(code: &str) -> String {
     match code {
         "MIGRATION_CONFIRMATION_FAILED" => "无法显示导入确认窗口，导入已中止。请在 Windows 桌面上重新打开导入器。",
-        "IMPORTER_PATH_UNAVAILABLE" => "无法定位导入器。请重新解压完整的导入工具后重试。",
-        "ELECTRON_DIST_INVALID" => return format!(
-            "离线运行库缺失或未通过校验。请重新解压完整的导入工具，确认 {SIDECAR} 文件夹与 import-legacy.exe 在同一目录。"
-        ),
+        "ELECTRON_DIST_INVALID" => "离线运行库未通过校验。请重新获取完整的 import-legacy.exe，再重试导入。",
         "PROFILE_UNAVAILABLE" => "无法访问当前 Windows 用户的配置目录。请使用旧版配置所属的 Windows 账号重试。",
         "LEGACY_PROFILE_INVALID" => "旧版配置目录不存在或无法安全访问。请确认使用旧版配置所属的 Windows 账号，保留原有目录和文件。",
         "LEGACY_BUSY" => "旧版程序或另一导入器正在使用配置。请退出相关程序后重试。",
@@ -147,7 +139,7 @@ fn failure_message(code: &str) -> String {
         "LEGACY_INVALID" => "旧版配置内容未通过校验。请检查旧版配置和备份后再重试。",
         "WORKSPACE_FAILED" => "无法准备或清理导入所需的临时文件。请检查磁盘空间和本机目录权限。",
         "HELPER_TIMEOUT" => "读取旧版配置超时。请检查本机状态后重试。",
-        "HELPER_FAILED" | "HELPER_PIPE_FAILED" => "离线读取旧版配置时出错。请重新解压完整的导入工具后重试。",
+        "HELPER_FAILED" | "HELPER_PIPE_FAILED" => "离线读取旧版配置时出错。请重新获取完整的 import-legacy.exe，再重试导入。",
         "DESTINATION_BUSY" => "新版配置正在使用。请退出新版和其他导入器后重试。",
         "DESTINATION_ALREADY_USED" => "新版已有不同的配置。请先备份新版配置并确认处理方式。",
         "DESTINATION_DAMAGED" => "新版配置已损坏或无法解密。请检查新版配置和备份后再重试。",
@@ -170,9 +162,17 @@ pub(crate) fn entry() -> std::process::ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if launch == Launch::VerifyRuntime {
+        return match verify_runtime() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let result = launch.run(
         || cleanup::dialog(START_TEXT, START_FLAGS),
-        std::env::current_exe,
         migrate_current_user,
     );
     let exit = if result.is_ok() {
@@ -196,8 +196,22 @@ pub(crate) fn entry() -> std::process::ExitCode {
             }
             Err(error) => eprintln!("{}", error.report()),
         },
+        Launch::VerifyRuntime => unreachable!("runtime verification has its own entry"),
     }
     exit
+}
+
+#[cfg(not(test))]
+fn verify_runtime() -> Result<()> {
+    use super::embedded::verify_runtime_in;
+    use std::io::{self, Write};
+
+    verify_runtime_in(&std::env::temp_dir(), RuntimeSource::embedded())?;
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(b"STOCK_RUNTIME_OK\n")
+        .and_then(|()| stdout.flush())
+        .map_err(|_| "RUNTIME_VERIFY_OUTPUT_FAILED")
 }
 
 #[cfg(test)]

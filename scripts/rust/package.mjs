@@ -4,8 +4,8 @@ import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { ensureDirectory, publishCandidate, withBuildLock, withFreshNsis } from './publish.mjs'
-import { installedStockRoot, verifyStock } from './stock-electron.mjs'
+import { ensureDirectory, publishCandidate, withBuildLock, withFreshNsis, withRuntimeCheckWorkspace } from './publish.mjs'
+import { installedStockRoot } from './stock-electron.mjs'
 
 const root = resolve(fileURLToPath(new URL('../../', import.meta.url)))
 const manager = join(root, 'src-tauri', 'manager')
@@ -18,6 +18,9 @@ const cargoTargetDir = join(runtime, 'target')
 const cargoRelease = join(cargoTargetDir, target, 'release')
 const nsisDir = join(cargoRelease, 'bundle', 'nsis')
 const bufferLimit = 32 * 1024 * 1024
+const privacyScanChunk = 4 * 1024 * 1024
+const runtimeCheckTimeout = 120_000
+const runtimeCheckMarker = Buffer.from('STOCK_RUNTIME_OK\n')
 const cargoFlagSeparator = '\u001f'
 const awsLcCflags = `AWS_LC_SYS_CFLAGS_${target.replaceAll('-', '_')}`
 
@@ -65,10 +68,15 @@ export function buildEnvironment(env, remaps, targetDir) {
 
 export function assertPrivate(bytes, remaps, label) {
   const prefixes = remaps.map(([prefix]) => prefix.toLowerCase())
-  for (const text of [bytes.toString('utf8'), bytes.toString('utf16le'), bytes.subarray(1).toString('utf16le')]) {
-    const normalized = text.toLowerCase()
-    if (prefixes.some((prefix) => normalized.includes(prefix))) {
-      throw new Error(`${label} 含本机编译路径。`)
+  // Bound decoded string sizes even with a compressed runtime embedded in the PE.
+  // Overlap covers a whole path across a chunk boundary, including multi-byte characters.
+  const overlap = 4 * Math.max(1, ...remaps.map(([prefix]) => prefix.length))
+  for (const [encoding, alignment] of [['utf8', 0], ['utf16le', 0], ['utf16le', 1]]) {
+    for (let start = alignment; start < bytes.length; start += privacyScanChunk) {
+      const normalized = bytes.toString(encoding, start, start + privacyScanChunk + overlap).toLowerCase()
+      if (prefixes.some((prefix) => normalized.includes(prefix))) {
+        throw new Error(`${label} 含本机编译路径。`)
+      }
     }
   }
 }
@@ -109,6 +117,31 @@ function readArtifact(file) {
   const info = lstatSync(file, { throwIfNoEntry: false })
   if (!info?.isFile() || info.size === 0) throw new Error(`${basename(file)} 缺失或不是非空普通文件。`)
   return readFileSync(file)
+}
+
+export function verifyImporterRuntime(file, bytes, workspace, env, spawn = spawnSync) {
+  const label = '导入器内置运行库自检'
+  assertIdentical(readArtifact(file), bytes, label)
+  withRuntimeCheckWorkspace(workspace, (cwd, temp) => {
+    // Windows may use SystemTemp for a process running as SYSTEM.
+    const systemRoot = Object.entries(env).find(([name]) => name.toUpperCase() === 'SYSTEMROOT')?.[1]
+    const result = spawn(file, ['--verify-runtime'], {
+      cwd,
+      env: { SystemRoot: systemRoot, TEMP: temp, TMP: temp, SystemTemp: temp },
+      shell: false,
+      timeout: runtimeCheckTimeout,
+      maxBuffer: 4096,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    // Never relay child output, which could contain a local absolute path.
+    if (result.error || result.status !== 0 || result.signal) {
+      const reason = result.error?.code ?? result.signal ?? `退出码 ${result.status}`
+      throw new Error(`${label}失败（${reason}）。`, { cause: result.error })
+    }
+    if (!result.stdout?.equals(runtimeCheckMarker)) throw new Error(`${label}未返回精确的成功标记。`)
+  })
+  assertIdentical(readArtifact(file), bytes, label)
 }
 
 function configVersion() {
@@ -273,12 +306,12 @@ function main(args) {
     const appBytes = buildBinary(app, 'desktop', options)
     const importerBytes = buildBinary(importer, 'legacy', options)
     const setupBytes = withFreshNsis(root, nsisDir, workspace, () => buildInstaller(sevenZip, version, appBytes, options))
-    const published = publishCandidate(root, workspace, { appBytes, setupBytes, importerBytes, stock }, verifyStock)
+    verifyImporterRuntime(join(cargoRelease, `${importer}.exe`), importerBytes, workspace, env)
+    const published = publishCandidate(root, workspace, { appBytes, setupBytes, importerBytes })
     for (const [destination, bytes] of published.files) {
       const digest = createHash('sha256').update(bytes).digest('hex')
       console.log(`${digest}  ${relative(root, destination)}`)
     }
-    console.log(`${published.bytes} bytes  ${relative(root, published.runtime)}`)
   })
 }
 

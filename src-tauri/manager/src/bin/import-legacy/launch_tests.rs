@@ -13,6 +13,9 @@ fn selects_gui_only_without_arguments_and_keeps_cli_errors() {
         parse(["--electron-dist", r"D:\Test Fixtures\electron"]),
         Ok(Launch::Cli(PathBuf::from(r"D:\Test Fixtures\electron")))
     );
+    assert_eq!(parse(["--verify-runtime"]), Ok(Launch::VerifyRuntime));
+    assert_eq!(parse(["--verify-runtime", "extra"]), Err(USAGE));
+    assert_eq!(parse(["--verify-runtime", "--verify-runtime"]), Err(USAGE));
     assert_eq!(parse(["--help"]), Err(USAGE));
     for args in [
         vec!["--electron-dist"],
@@ -28,22 +31,16 @@ fn selects_gui_only_without_arguments_and_keeps_cli_errors() {
 }
 
 #[test]
-fn uses_the_executable_sibling_only_after_no_arg_confirmation() {
+fn selects_embedded_source_after_no_arg_confirmation() {
     let confirmed = Cell::new(false);
     let result = parse([]).unwrap().run(
         || {
             confirmed.set(true);
             IDYES
         },
-        || {
-            assert!(confirmed.get());
-            Ok(PathBuf::from(r"D:\Release Folder\import-legacy.exe"))
-        },
         |distribution| {
-            assert_eq!(
-                distribution,
-                Path::new(r"D:\Release Folder\import-legacy-runtime")
-            );
+            assert!(confirmed.get());
+            assert!(matches!(distribution, RuntimeSource::Embedded(_)));
             Ok(Outcome::Imported(Cleanup::Kept))
         },
     );
@@ -52,12 +49,11 @@ fn uses_the_executable_sibling_only_after_no_arg_confirmation() {
 }
 
 #[test]
-fn no_cancel_and_dialog_failure_never_resolve_paths_or_run_migration() {
+fn no_cancel_and_dialog_failure_never_run_migration() {
     for answer in [IDNO, IDCANCEL, 0, -1] {
         let result = parse([]).unwrap().run(
             || answer,
-            || panic!("should not resolve the executable"),
-            |_| panic!("should not reach any profile"),
+            |_| panic!("should not reach any profile or runtime"),
         );
         if matches!(answer, IDNO | IDCANCEL) {
             assert_eq!(result, Err("MIGRATION_CANCELLED".into()));
@@ -71,35 +67,33 @@ fn no_cancel_and_dialog_failure_never_resolve_paths_or_run_migration() {
         }
     }
     assert_eq!(
-        parse(["--electron-dist", r"D:\electron"]).unwrap().run(
-            || 0,
-            || panic!("CLI must not resolve a sidecar"),
-            |_| panic!("should not reach any profile"),
-        ),
+        parse(["--electron-dist", r"D:\electron"])
+            .unwrap()
+            .run(|| 0, |_| panic!("should not reach any profile or runtime"),),
         Err("MIGRATION_CANCELLED".into())
     );
 }
 
 #[test]
-fn gui_reports_executable_lookup_and_runtime_errors() {
-    let result = parse([]).unwrap().run(
-        || IDYES,
-        || Err(io::Error::other(r"D:\private\session")),
-        |_| panic!("should not reach any profile"),
+fn verification_mode_cannot_enter_the_migration_workflow() {
+    assert_eq!(
+        parse(["--verify-runtime"]).unwrap().run(
+            || panic!("self-check must not prompt"),
+            |_| panic!("self-check must not migrate"),
+        ),
+        Err(USAGE.into())
     );
-    assert_eq!(result, Err("IMPORTER_PATH_UNAVAILABLE".into()));
-    let text = gui_notice(&result).unwrap().text;
-    assert!(text.contains("无法定位导入器"));
-    assert!(!text.contains("private"));
+}
 
-    let result = parse([]).unwrap().run(
-        || IDYES,
-        || Ok(PathBuf::from(r"D:\Release\import-legacy.exe")),
-        |_| Err("ELECTRON_DIST_INVALID".into()),
-    );
+#[test]
+fn gui_runtime_error_explains_how_to_retry() {
+    let result = parse([])
+        .unwrap()
+        .run(|| IDYES, |_| Err("ELECTRON_DIST_INVALID".into()));
     let text = gui_notice(&result).unwrap().text;
-    assert!(text.contains("缺失或未通过校验"));
-    assert!(text.contains("import-legacy-runtime"));
+    assert!(text.contains("离线运行库未通过校验"));
+    assert!(text.contains("重新获取完整的 import-legacy.exe"));
+    assert!(!text.contains("import-legacy-runtime"));
     assert!(!text.contains("D:\\"));
 }
 
@@ -107,9 +101,11 @@ fn gui_reports_executable_lookup_and_runtime_errors() {
 fn cli_uses_the_explicit_distribution() {
     let result = parse(["--electron-dist", r"D:\Stock"]).unwrap().run(
         || IDYES,
-        || panic!("CLI must not resolve a sidecar"),
         |distribution| {
-            assert_eq!(distribution, Path::new(r"D:\Stock"));
+            assert!(matches!(
+                distribution,
+                RuntimeSource::Explicit(path) if path == std::path::Path::new(r"D:\Stock")
+            ));
             Ok(Outcome::NoRecords)
         },
     );

@@ -7,6 +7,7 @@
 #[path = "import-legacy"]
 mod migration {
     mod cleanup;
+    mod embedded;
     mod launch;
 
     #[cfg(not(test))]
@@ -18,6 +19,7 @@ mod migration {
     #[cfg(test)]
     use cleanup::Cleanup;
     use cleanup::{Confirmation, LegacyRecord, MigrationError};
+    use embedded::{stage_electron, RuntimeSource};
     use launch::Outcome;
     use serde::{de::DeserializeOwned, Deserialize, Serialize};
     use sha2::{Digest, Sha256};
@@ -34,12 +36,16 @@ mod migration {
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{
+        ERROR_NO_MORE_FILES, HANDLE, NTSTATUS, UNICODE_STRING, WAIT_ABANDONED, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetDriveTypeW, GetFileInformationByHandle, GetFileType, GetFinalPathNameByHandleW,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TYPE_PIPE,
-        VOLUME_NAME_DOS,
+        FileFullDirectoryInfo, GetDriveTypeW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, FILE_TYPE_PIPE,
+        SYNCHRONIZE, VOLUME_NAME_DOS,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -59,8 +65,6 @@ mod migration {
     const LOCAL_STATE: &str = "Local State";
     const LOCAL_STATE_LIMIT: u64 = 4 * 1024 * 1024;
     const FIXED_DRIVE: u32 = 3;
-    const STOCK_BYTES: u64 = 375_096_692;
-    const STOCK_HASH: &str = "ebb796d619f77a8aea147caef01cde2f3dbcceb9b3deb7fee655afa9ca40d612";
     const REQUEST: &[u8] = b"AM-LEGACY-V1\n";
     const RESPONSE: &[u8] = b"AM-LEGACY-REPLY-V1\n";
     const HELPER: &[u8] = include_bytes!("../../../../scripts/rust/migration/legacy-helper.cjs");
@@ -81,6 +85,10 @@ mod migration {
 
     impl Directory {
         fn open(path: &Path) -> io::Result<Self> {
+            Self::open_with_access(path, FILE_READ_ATTRIBUTES)
+        }
+
+        fn open_with_access(path: &Path, access: u32) -> io::Result<Self> {
             let mut parts = path.components();
             let drive = match parts.next() {
                 Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -97,7 +105,7 @@ mod migration {
             if unsafe { GetDriveTypeW(wide(&root).as_ptr()) } != FIXED_DRIVE {
                 return Err(unsafe_path());
             }
-            let (pin, mut path) = pin_directory(&root)?;
+            let (pin, mut path) = pin_directory(&root, access)?;
             if path != root {
                 return Err(unsafe_path());
             }
@@ -106,7 +114,7 @@ mod migration {
                 let Component::Normal(name) = part else {
                     return Err(unsafe_path());
                 };
-                let (pin, child) = pin_directory(&path.join(checked_name(name)?))?;
+                let (pin, child) = pin_directory(&path.join(checked_name(name)?), access)?;
                 if child.parent() != Some(path.as_path()) {
                     return Err(unsafe_path());
                 }
@@ -114,6 +122,27 @@ mod migration {
                 path = child;
             }
             Ok(Self { path, _pins: pins })
+        }
+
+        fn handle(&self) -> &File {
+            self._pins.last().expect("pinned directory")
+        }
+
+        fn pin_workspace_parent(&self) -> io::Result<Self> {
+            // Traverse participates in share-mode enforcement without requiring a directory listing.
+            let parent = Self::open_with_access(&self.path, FILE_TRAVERSE | FILE_READ_ATTRIBUTES)?;
+            let identity = |file| {
+                let info = checked_info(file, true)?;
+                Ok::<_, io::Error>((
+                    info.dwVolumeSerialNumber,
+                    info.nFileIndexHigh,
+                    info.nFileIndexLow,
+                ))
+            };
+            if parent.path != self.path || identity(parent.handle())? != identity(self.handle())? {
+                return Err(unsafe_path());
+            }
+            Ok(parent)
         }
     }
 
@@ -170,14 +199,23 @@ mod migration {
         Ok(PathBuf::from(OsString::from_wide(path)))
     }
 
-    fn pin_directory(path: &Path) -> io::Result<(File, PathBuf)> {
+    fn pin_directory(path: &Path, access: u32) -> io::Result<(File, PathBuf)> {
         let file = OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(access)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let path = normalized(&file, true)?;
         Ok((file, path))
+    }
+
+    fn pin_list_directory(path: &Path) -> io::Result<File> {
+        // Listing access makes FILE_SHARE_READ apply to later write and delete opens.
+        let (pin, resolved) = pin_directory(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)?;
+        if resolved != path {
+            return Err(unsafe_path());
+        }
+        Ok(pin)
     }
 
     fn pinned_file(path: &Path) -> io::Result<File> {
@@ -306,119 +344,209 @@ mod migration {
             .ok_or("LEGACY_READ_FAILED")
     }
 
-    fn stage_electron(source: &Path, dest: &Path) -> Result<Vec<File>> {
-        let stock = Directory::open(source).map_err(|_| "ELECTRON_DIST_INVALID")?;
-        let mut version = String::new();
-        pinned_file(&stock.path.join("version"))
-            .and_then(|file| file.take(32).read_to_string(&mut version))
-            .map_err(|_| "ELECTRON_DIST_INVALID")?;
-        if version.trim().trim_start_matches('v') != "45.8.2" {
-            return Err("ELECTRON_DIST_INVALID");
-        }
-        let mut stock_copy = StockCopy {
-            hash: Sha256::new(),
-            remaining_bytes: STOCK_BYTES,
-            remaining_entries: 512,
-            pins: Vec::new(),
-        };
-        fs::create_dir(dest).map_err(|_| "WORKSPACE_FAILED")?;
-        stock_copy
-            .stage(&stock.path, dest, "", 0)
-            .map_err(|_| "ELECTRON_DIST_INVALID")?;
-        if stock_copy.remaining_bytes != 0 || hex::encode(stock_copy.hash.finalize()) != STOCK_HASH
-        {
-            return Err("ELECTRON_DIST_INVALID");
-        }
-        Ok(stock_copy.pins)
-    }
-
-    struct StockCopy {
-        hash: Sha256,
-        remaining_bytes: u64,
-        remaining_entries: usize,
-        pins: Vec<File>,
-    }
-
-    impl StockCopy {
-        fn stage(
-            &mut self,
-            source: &Path,
-            dest: &Path,
-            prefix: &str,
-            depth: usize,
-        ) -> io::Result<()> {
-            if depth > 4 {
-                return Err(unsafe_path());
-            }
-            let (_source_pin, resolved) = pin_directory(source)?;
-            let (dest_pin, resolved_dest) = pin_directory(dest)?;
-            if resolved != source || resolved_dest != dest {
-                return Err(unsafe_path());
-            }
-            self.pins.push(dest_pin);
-            let mut names = fs::read_dir(source)?
-                .take(self.remaining_entries + 1)
-                .map(|entry| entry.map(|entry| entry.file_name()))
-                .collect::<io::Result<Vec<_>>>()?;
-            self.remaining_entries = self
-                .remaining_entries
-                .checked_sub(names.len())
-                .ok_or_else(unsafe_path)?;
-            names.sort();
-            for name in names {
-                let name = checked_name(&name)?
-                    .to_str()
-                    .filter(|name| name.is_ascii())
-                    .ok_or_else(unsafe_path)?;
-                let entry = format!("{prefix}{name}");
-                let from = source.join(name);
-                let to = dest.join(name);
-                if fs::symlink_metadata(&from)?.is_dir() {
-                    fs::create_dir(&to)?;
-                    self.hash
-                        .update(serde_json::to_vec(&["directory", &entry])?);
-                    self.hash.update(b"\n");
-                    self.stage(&from, &to, &format!("{entry}/"), depth + 1)?;
-                } else {
-                    let mut file = pinned_file(&from)?;
-                    let size = file.metadata()?.len();
-                    self.remaining_bytes = self
-                        .remaining_bytes
-                        .checked_sub(size)
-                        .ok_or_else(unsafe_path)?;
-                    let mut out = OpenOptions::new().write(true).create_new(true).open(&to)?;
-                    if io::copy(&mut file, &mut out)? != size {
-                        return Err(unsafe_path());
-                    }
-                    drop(out);
-                    // Pin and hash the actual copy that will be loaded, including DLLs and resources.
-                    let mut copied = pinned_file(&to)?;
-                    let mut digest = Sha256::new();
-                    io::copy(&mut copied, &mut digest)?;
-                    self.pins.push(copied);
-                    self.hash.update(serde_json::to_vec(&[
-                        "file",
-                        &entry,
-                        &hex::encode(digest.finalize()),
-                    ])?);
-                    self.hash.update(b"\n");
-                }
-            }
-            Ok(())
-        }
-    }
-
-    fn workspace(parent: &Path) -> Result<tempfile::TempDir> {
-        let root = tempfile::Builder::new()
+    #[cfg(test)]
+    fn fresh_workspace(parent: &Path) -> Result<tempfile::TempDir> {
+        tempfile::Builder::new()
             .prefix("aliasmode-import-")
             .tempdir_in(parent)
-            .map_err(|_| "WORKSPACE_FAILED")?;
+            .map_err(|_| "WORKSPACE_FAILED")
+    }
+
+    fn prepare_profile(root: &Path) -> Result<()> {
         for name in [
             "profile", "logs", "crashes", "tmp", "roaming", "local", "home",
         ] {
-            fs::create_dir(root.path().join(name)).map_err(|_| "WORKSPACE_FAILED")?;
+            fs::create_dir(root.join(name)).map_err(|_| "WORKSPACE_FAILED")?;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn workspace(parent: &Path) -> Result<tempfile::TempDir> {
+        let root = fresh_workspace(parent)?;
+        prepare_profile(root.path())?;
         Ok(root)
+    }
+
+    // CreateFileW cannot create a directory and return its handle in one operation.
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: HANDLE,
+        object_name: *mut UNICODE_STRING,
+        attributes: u32,
+        security_descriptor: *const std::ffi::c_void,
+        security_quality_of_service: *const std::ffi::c_void,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtCreateFile(
+            handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut [usize; 2],
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *const std::ffi::c_void,
+            ea_length: u32,
+        ) -> NTSTATUS;
+    }
+
+    fn create_workspace(parent: &Directory, name: &str) -> io::Result<(File, PathBuf)> {
+        const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+        const FILE_DIRECTORY_FILE: u32 = 0x01;
+        const FILE_CREATE: u32 = 0x02;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        if !name
+            .strip_prefix("aliasmode-import-")
+            .is_some_and(|suffix| {
+                (1..=32).contains(&suffix.len())
+                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        {
+            return Err(unsafe_path());
+        }
+        let mut name_wide = wide(name);
+        let mut object_name = UNICODE_STRING {
+            Length: ((name_wide.len() - 1) * 2) as u16,
+            MaximumLength: (name_wide.len() * 2) as u16,
+            Buffer: name_wide.as_mut_ptr(),
+        };
+        let attrs = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: parent.handle().as_raw_handle(),
+            object_name: &mut object_name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: null(),
+            security_quality_of_service: null(),
+        };
+        let mut handle = std::ptr::null_mut();
+        let mut io_status = [0; 2];
+        // SAFETY: This passes a live parent handle, one generated relative path component and
+        // writable handle/status outputs. IO_STATUS_BLOCK is two pointer-sized words on x64.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                &attrs,
+                &mut io_status,
+                null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                null(),
+                0,
+            )
+        };
+        if status < 0 || handle.is_null() {
+            return Err(unsafe_path());
+        }
+        // SAFETY: Exclusive creation succeeded and returned a new owned handle.
+        let file = unsafe { File::from_raw_handle(handle) };
+        let path = normalized(&file, true)?;
+        if path != parent.path.join(name) {
+            return Err(unsafe_path());
+        }
+        Ok((file, path))
+    }
+
+    fn workspace_entries(root: &File) -> io::Result<Vec<(OsString, u32)>> {
+        // Enumerate through the creation handle; pathname-based readers may omit FILE_SHARE_DELETE.
+        const NAME: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let mut words = [0_u64; 1024];
+        let mut entries = Vec::new();
+        loop {
+            // SAFETY: The buffer is aligned and writable and the directory handle is live.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    root.as_raw_handle(),
+                    FileFullDirectoryInfo,
+                    words.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&words) as u32,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    Ok(entries)
+                } else {
+                    Err(error)
+                };
+            }
+            let mut offset = 0;
+            loop {
+                let bytes = std::mem::size_of_val(&words);
+                if offset > bytes - std::mem::size_of::<FILE_FULL_DIR_INFO>()
+                    || !offset.is_multiple_of(8)
+                {
+                    return Err(unsafe_path());
+                }
+                // SAFETY: The offset was checked for both alignment and size.
+                let entry =
+                    unsafe { &*words.as_ptr().add(offset / 8).cast::<FILE_FULL_DIR_INFO>() };
+                let length = entry.FileNameLength as usize;
+                if length == 0 || !length.is_multiple_of(2) || length > bytes - offset - NAME {
+                    return Err(unsafe_path());
+                }
+                // SAFETY: The validated name lies inside the live, aligned output buffer.
+                let name = unsafe {
+                    let start = words.as_ptr().cast::<u8>().add(offset + NAME).cast::<u16>();
+                    std::slice::from_raw_parts(start, length / 2)
+                };
+                if !matches!(name, [46] | [46, 46]) {
+                    if entries.len() >= 512 || name.iter().any(|&c| matches!(c, 0 | 47 | 58 | 92)) {
+                        return Err(unsafe_path());
+                    }
+                    entries.push((OsString::from_wide(name), entry.FileAttributes));
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                let next = entry.NextEntryOffset as usize;
+                if next < NAME + length || next > bytes - offset {
+                    return Err(unsafe_path());
+                }
+                offset += next;
+            }
+        }
+    }
+
+    fn clear_workspace(root: &File, path: &Path) -> io::Result<()> {
+        let mut literal = OsString::from(r"\\?\");
+        literal.push(path);
+        for (name, attributes) in workspace_entries(root)? {
+            let child = Path::new(&literal).join(name);
+            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                fs::remove_file(child)?;
+            } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                fs::remove_dir(child)?;
+            } else {
+                fs::remove_dir_all(child)?;
+            }
+        }
+        // Only the empty root may be deleted, and only through its original handle.
+        if !cleanup::set_disposition(root, true) {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn with_workspace<T>(parent: &Directory, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let parent = parent
+            .pin_workspace_parent()
+            .map_err(|_| "WORKSPACE_FAILED")?;
+        let name = format!("aliasmode-import-{}", uuid::Uuid::new_v4().simple());
+        let (root, path) = create_workspace(&parent, &name).map_err(|_| "WORKSPACE_FAILED")?;
+        let result = work(&path);
+        clear_workspace(&root, &path).map_err(|_| "WORKSPACE_FAILED")?;
+        drop(root);
+        result
     }
 
     fn electron_command(
@@ -665,7 +793,7 @@ mod migration {
     fn migrate(
         roaming: &Path,
         local: &Path,
-        distribution: &Path,
+        distribution: RuntimeSource<'_>,
         confirm: impl FnOnce([bool; 2]) -> Confirmation,
     ) -> Result<Outcome, MigrationError> {
         let roaming = Directory::open(roaming).map_err(|_| "LEGACY_PROFILE_INVALID")?;
@@ -690,31 +818,33 @@ mod migration {
         let destination = local.path.join(APP_ID).join("data");
         let store = Store::open(&destination).map_err(destination_error)?;
         let (state, prefs) = if let Some(key) = &key {
-            let stage = workspace(&local.path)?;
-            let profile =
-                Directory::open(&stage.path().join("profile")).map_err(|_| "WORKSPACE_FAILED")?;
-            let runtime = stage.path().join("electron");
-            let mut pins = stage_electron(distribution, &runtime)?;
-            stage_key(key, &profile.path.join(LOCAL_STATE))?;
-            for (index, record) in records.iter_mut().enumerate() {
-                if let Some(record) = record {
-                    let path = profile.path.join(RECORDS[index]);
-                    record.digest = stage_ciphertext(&record.file, &path, LIMITS[index])?;
-                    let pin = pinned_file(&path).map_err(|_| "WORKSPACE_FAILED")?;
-                    if cleanup::ciphertext_digest(&pin, LIMITS[index])
-                        .map_err(|_| "WORKSPACE_FAILED")?
-                        != record.digest
-                    {
-                        return Err("WORKSPACE_FAILED".into());
+            with_workspace(&local, |workspace| {
+                // Chromium opens its working directory separately. Keep it below the delete pin.
+                let stage = workspace.join("aliasmode-import-stage");
+                fs::create_dir(&stage).map_err(|_| "WORKSPACE_FAILED")?;
+                let _stage_pin = pin_list_directory(&stage).map_err(|_| "WORKSPACE_FAILED")?;
+                prepare_profile(&stage)?;
+                let profile =
+                    Directory::open(&stage.join("profile")).map_err(|_| "WORKSPACE_FAILED")?;
+                let runtime = stage.join("electron");
+                let mut pins = stage_electron(distribution, &runtime)?;
+                stage_key(key, &profile.path.join(LOCAL_STATE))?;
+                for (index, record) in records.iter_mut().enumerate() {
+                    if let Some(record) = record {
+                        let path = profile.path.join(RECORDS[index]);
+                        record.digest = stage_ciphertext(&record.file, &path, LIMITS[index])?;
+                        let pin = pinned_file(&path).map_err(|_| "WORKSPACE_FAILED")?;
+                        if cleanup::ciphertext_digest(&pin, LIMITS[index])
+                            .map_err(|_| "WORKSPACE_FAILED")?
+                            != record.digest
+                        {
+                            return Err("WORKSPACE_FAILED");
+                        }
+                        pins.push(pin);
                     }
-                    pins.push(pin);
                 }
-            }
-            let result = export(&runtime, stage.path(), present);
-            drop(pins);
-            drop(profile);
-            stage.close().map_err(|_| "WORKSPACE_FAILED")?;
-            result?
+                export(&runtime, &stage, present)
+            })?
         } else {
             (None, None)
         };
@@ -813,12 +943,12 @@ mod migration {
                 .expect("workspace root");
             let base = Directory::open(&project.join(".runtime/rust-full"))
                 .expect("prepare .runtime/rust-full before running the fixture");
-            let distribution = base.path.join("electron-45.8.2-win32-x64");
             let fixture = workspace(&base.path).expect("fresh synthetic workspace");
             let root = fixture.path();
             let runtime = root.join("electron-fixture");
-            let runtime_pins =
-                stage_electron(&distribution, &runtime).expect("approved workspace stock Electron");
+            let runtime_pins = stage_electron(RuntimeSource::embedded(), &runtime)
+                .expect("approved embedded Electron");
+            let distribution = RuntimeSource::Explicit(&runtime);
             let roaming = root.join("roaming");
             let local = root.join("local");
             let source = roaming.join(LEGACY_NAME);
@@ -834,7 +964,7 @@ mod migration {
             const TEST_MUTEX: &str = "AliasMode Migration Synthetic Only";
             let _test_mutex = SourceLock::acquire(TEST_MUTEX).expect("synthetic startup mutex");
             let migrate = || {
-                super::migrate(&roaming, &local, &distribution, |_| {
+                super::migrate(&roaming, &local, distribution, |_| {
                     panic!("failed migration must not ask to delete legacy records")
                 })
             };
@@ -874,13 +1004,16 @@ mod migration {
                 fs::write(&path, &original[record]).expect("restore synthetic source");
             }
 
-            let keep = || {
-                super::migrate(&roaming, &local, &distribution, |present| {
+            let keep = |distribution| {
+                super::migrate(&roaming, &local, distribution, |present| {
                     assert_eq!(present, [true; 2]);
                     Confirmation::Keep
                 })
             };
-            assert!(matches!(keep(), Ok(Outcome::Imported(Cleanup::Kept))));
+            assert!(matches!(
+                keep(RuntimeSource::embedded()),
+                Ok(Outcome::Imported(Cleanup::Kept))
+            ));
             let store = Store::open(&destination).expect("reopen published destination");
             assert!(
                 digest_for(&store) == expected,
@@ -895,7 +1028,10 @@ mod migration {
                 "migration changed the legacy profile"
             );
 
-            assert!(matches!(keep(), Ok(Outcome::Imported(Cleanup::Kept))));
+            assert!(matches!(
+                keep(distribution),
+                Ok(Outcome::Imported(Cleanup::Kept))
+            ));
             assert!(
                 bytes(&pair_path) == committed,
                 "retry rewrote the destination"
@@ -944,7 +1080,7 @@ mod migration {
                 (None, Confirmation::Keep),
                 (Some(mismatched.as_slice()), Confirmation::Unavailable),
             ] {
-                let result = super::migrate(&roaming, &local, &distribution, |_| {
+                let result = super::migrate(&roaming, &local, distribution, |_| {
                     if let Some(data) = payload {
                         fs::write(&pair_path, data).unwrap();
                     } else {
@@ -963,7 +1099,7 @@ mod migration {
 
             let reader = File::open(source.join(RECORDS[1])).unwrap();
             assert_eq!(
-                super::migrate(&roaming, &local, &distribution, |present| {
+                super::migrate(&roaming, &local, distribution, |present| {
                     assert_eq!(present, [true; 2]);
                     Confirmation::Delete
                 }),
@@ -976,7 +1112,7 @@ mod migration {
             assert_eq!(SOURCE_FILES.map(|name| bytes(&source.join(name))), original);
 
             assert_eq!(
-                super::migrate(&roaming, &local, &distribution, |present| {
+                super::migrate(&roaming, &local, distribution, |present| {
                     assert_eq!(present, [true; 2]);
                     assert!(
                         matches!(Store::open(&destination), Err(fault) if fault.code == "BUSY")
@@ -1014,7 +1150,7 @@ mod migration {
             let single_local = root.join("single-local");
             fs::create_dir(&single_local).unwrap();
             assert_eq!(
-                super::migrate(&roaming, &single_local, &distribution, |present| {
+                super::migrate(&roaming, &single_local, distribution, |present| {
                     assert_eq!(present, [false, true]);
                     Confirmation::Delete
                 }),
@@ -1036,9 +1172,12 @@ mod migration {
             let empty_local = root.join("empty-local");
             fs::create_dir(&empty_local).unwrap();
             assert_eq!(
-                super::migrate(&roaming, &empty_local, &distribution, |_| panic!(
-                    "no records"
-                )),
+                super::migrate(
+                    &roaming,
+                    &empty_local,
+                    RuntimeSource::Explicit(&root.join("missing-runtime")),
+                    |_| panic!("no records")
+                ),
                 Ok(Outcome::NoRecords)
             );
             let empty = Store::open(&empty_local.join(APP_ID).join("data")).unwrap();
@@ -1058,7 +1197,7 @@ mod migration {
     }
 
     #[cfg(not(test))]
-    fn migrate_current_user(distribution: &Path) -> Result<Outcome, MigrationError> {
+    fn migrate_current_user(distribution: RuntimeSource<'_>) -> Result<Outcome, MigrationError> {
         use std::ptr::null_mut;
         use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{

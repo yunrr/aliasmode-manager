@@ -1,10 +1,9 @@
 import {
-  cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
+  lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 
 const lockName = '.package-lock'
-const runtimeName = 'import-legacy-runtime'
 const sharingRetries = process.platform === 'win32' ? 3 : 0
 const retryDelay = 50
 const retryWait = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
@@ -69,16 +68,13 @@ export function withBuildLock(root, runtime, build) {
     if (workspace.publication) cleanPublication(workspace)
     try {
       const options = { recursive: true, maxRetries: sharingRetries, retryDelay }
-      if (workspace.publication) {
-        // These scratch directories contain build tools and fresh NSIS output.
-        for (const name of ['7zip', 'nsis-built']) {
-          const scratch = join(path, name)
-          if (ordinaryEntry(scratch, true)) rmSync(scratch, options)
-        }
-        retrySharingViolation(() => rmdirSync(path))
-      } else {
-        rmSync(path, options)
+      // These scratch directories contain build tools and fresh NSIS output.
+      for (const name of ['7zip', 'nsis-built']) {
+        const scratch = join(path, name)
+        if (ordinaryEntry(scratch, true)) rmSync(scratch, options)
       }
+      // An unknown sibling (or a recovery directory) must keep the lock intact.
+      retrySharingViolation(() => rmdirSync(path))
     } catch (error) {
       throw new Error(`无法清理打包锁 ${label}（${error.code ?? error.message}）。请检查其中的暂存和备份。`, { cause: error })
     }
@@ -96,6 +92,33 @@ function retrySharingViolation(action) {
       Atomics.wait(retryWait, 0, 0, retryDelay * (retries + 1))
     }
   }
+}
+
+export function withRuntimeCheckWorkspace(workspace, verify) {
+  const cwd = join(workspace.path, 'verify-runtime')
+  const temp = join(cwd, 'temp')
+  mkdirSync(cwd)
+  let createdTemp = false
+  return withCleanup(() => {
+    mkdirSync(temp)
+    createdTemp = true
+    return verify(cwd, temp)
+  }, () => {
+    try {
+      // The importer owns its temporary files. Any residue must fail the check.
+      for (const directory of createdTemp ? [temp, cwd] : [cwd]) {
+        retrySharingViolation(() => {
+          if (!ordinaryEntry(cwd, true) || !ordinaryEntry(directory, true)) {
+            throw new Error('自检目录在清理前消失。')
+          }
+          rmdirSync(directory)
+        })
+      }
+    } catch (error) {
+      workspace.preserve = true
+      throw new Error(`无法安全清理导入器自检工作区（${error.code ?? error.message}）。请检查 ${workspace.label} 中的 verify-runtime。`, { cause: error })
+    }
+  })
 }
 
 function moveToVacant(source, destination, move) {
@@ -128,47 +151,21 @@ export function withFreshNsis(root, directory, workspace, build, move = renameSy
   })
 }
 
-function assertManagedRuntime(directory, stock, entries) {
-  // Protect entries outside the stock layout, even when the runtime fingerprint is already invalid.
-  const expectedNames = new Set(readdirSync(stock))
-  for (const name of readdirSync(directory)) {
-    if (!expectedNames.has(name)) throw new Error('现有导入运行库含未托管文件或目录，请先检查该目录。')
-    const expected = join(stock, name)
-    const path = join(directory, name)
-    const isDirectory = lstatSync(expected).isDirectory()
-    ordinaryEntry(path, isDirectory)
-    if (isDirectory) assertManagedRuntime(path, expected, entries)
-    entries?.push({ path, isDirectory })
-  }
-}
-
-function publicationEntries(directory, expected, stock, backup) {
-  const entries = []
+function publicationEntries(directory, expected, backup) {
   const present = ordinaryEntry(directory, true)
   const names = present ? readdirSync(directory) : []
   if (names.some((name) => !expected.has(name)) || (backup && names.length !== expected.size)) {
     throw new Error('目录条目与本次发布记录不符。')
   }
-  for (const name of names) {
-    const path = join(directory, name)
-    const isDirectory = name === runtimeName
-    if (!ordinaryEntry(path, isDirectory)) throw new Error('发布文件在检查时消失。')
-    if (isDirectory) {
-      try {
-        assertManagedRuntime(path, stock, entries)
-      } catch (error) {
-        const location = backup ? '备份' : '暂存'
-        throw new Error(`导入运行库${location}检查失败。`, { cause: error })
-      }
-    }
-    entries.push({ path, isDirectory })
+  const files = names.map((name) => join(directory, name))
+  for (const path of files) {
+    if (!ordinaryEntry(path, false)) throw new Error('发布文件在检查时消失。')
   }
-  if (present) entries.push({ path: directory, isDirectory: true })
-  return entries
+  return { present, files }
 }
 
 function cleanPublication(workspace) {
-  const { backup, staged, stock, changes, stagedNames } = workspace.publication
+  const { backup, staged, changes, stagedNames } = workspace.publication
   const savedNames = new Set()
   for (const change of changes) {
     if (change.saved) savedNames.add(basename(change.backup))
@@ -176,41 +173,26 @@ function cleanPublication(workspace) {
   }
   let directory = backup
   try {
-    const backups = publicationEntries(backup, savedNames, stock, true)
+    const backups = publicationEntries(backup, savedNames, true)
     directory = staged
-    const staging = publicationEntries(staged, stagedNames, stock, false)
-    for (const [root, entries] of [[backup, backups], [staged, staging]]) {
+    const staging = publicationEntries(staged, stagedNames, false)
+    for (const [root, { present, files }] of [[backup, backups], [staged, staging]]) {
       directory = root
-      // A late addition can keep a directory nonempty. Only delete the checked entries.
-      for (const { path, isDirectory } of entries) {
+      // A late addition can keep a directory nonempty. Only delete the checked files.
+      for (const path of files) {
         retrySharingViolation(() => {
-          if (!ordinaryEntry(path, isDirectory)) return
-          if (isDirectory) rmdirSync(path)
-          else unlinkSync(path)
+          if (ordinaryEntry(path, false)) unlinkSync(path)
         })
       }
+      if (present) retrySharingViolation(() => {
+        if (ordinaryEntry(root, true)) rmdirSync(root)
+      })
     }
   } catch (error) {
     const location = directory === backup ? '备份' : '暂存'
     const reason = error.code ?? error.message
     throw new Error(`无法安全清理发布${location}（${reason}），已保留打包锁。请检查 ${workspace.label} 中的 ${basename(directory)}。`, { cause: error })
   }
-}
-
-function stageRuntime(source, destination, staged, verifyStock) {
-  const bytes = verifyStock(source)
-  const existing = Boolean(ordinaryEntry(destination, true))
-  if (existing) {
-    assertManagedRuntime(destination, source)
-    try {
-      if (verifyStock(destination) === bytes) return { bytes, reuse: true }
-    } catch (error) {
-      if (error.code && error.code !== 'ENOENT') throw error
-    }
-  }
-  cpSync(source, staged, { recursive: true, errorOnExist: true, force: false })
-  if (verifyStock(staged) !== bytes) throw new Error('暂存的导入运行库字节数与已安装运行库不一致。')
-  return { bytes, existing }
 }
 
 function replaceArtifacts(changes, workspace, move) {
@@ -253,7 +235,7 @@ function replaceArtifacts(changes, workspace, move) {
   }
 }
 
-export function publishCandidate(root, workspace, { appBytes, setupBytes, importerBytes, stock }, verifyStock, move = renameSync) {
+export function publishCandidate(root, workspace, { appBytes, setupBytes, importerBytes }, move = renameSync) {
   const output = join(root, 'release')
   ensureDirectory(root, output)
   const staged = join(workspace.path, 'staged')
@@ -267,8 +249,8 @@ export function publishCandidate(root, workspace, { appBytes, setupBytes, import
     ['import-legacy.exe', importerBytes],
   ]
   const changes = []
-  const stagedNames = new Set([...files.map(([name]) => name), runtimeName])
-  workspace.publication = { backup, staged, stock, changes, stagedNames }
+  const stagedNames = new Set(files.map(([name]) => name))
+  workspace.publication = { backup, staged, changes, stagedNames }
   mkdirSync(staged)
   mkdirSync(backup)
   for (const [name, bytes] of files) {
@@ -278,9 +260,6 @@ export function publishCandidate(root, workspace, { appBytes, setupBytes, import
     if (!readFileSync(file.staged).equals(bytes)) throw new Error(`${name} 的暂存字节与本次构建不一致。`)
     changes.push({ ...file, existing })
   }
-  const runtime = entry(runtimeName)
-  const prepared = stageRuntime(stock, runtime.destination, runtime.staged, verifyStock)
-  if (!prepared.reuse) changes.push({ ...runtime, existing: prepared.existing })
   replaceArtifacts(changes, workspace, move)
-  return { files: files.map(([name, bytes]) => [join(output, name), bytes]), runtime: runtime.destination, bytes: prepared.bytes }
+  return { files: files.map(([name, bytes]) => [join(output, name), bytes]) }
 }

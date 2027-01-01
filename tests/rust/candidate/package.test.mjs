@@ -6,7 +6,7 @@ import { basename, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
-  appEntry, assertPrivate, assertWindowsX64, buildEnvironment, nsisInspector, pathRemaps, selectInstaller,
+  appEntry, assertPrivate, assertWindowsX64, buildEnvironment, nsisInspector, pathRemaps, selectInstaller, verifyImporterRuntime,
 } from '../../../scripts/rust/package.mjs'
 import { ensureDirectory, publishCandidate, withBuildLock, withFreshNsis } from '../../../scripts/rust/publish.mjs'
 
@@ -80,6 +80,20 @@ test('binary privacy checks reject UTF-8 and either UTF-16LE alignment', () => {
   assert.doesNotThrow(() => assertPrivate(Buffer.from('/build/project/src/main.rs'), remaps, 'fixture.exe'))
 })
 
+test('large binary privacy scanning finds paths spanning a chunk boundary', () => {
+  const boundary = 8 * 1024 * 1024
+  const image = Buffer.alloc(boundary + 256)
+  const prefix = 'D:/Synthetic Workspace/项目'
+  assert.doesNotThrow(() => assertPrivate(image, remaps, 'fixture.exe'))
+  for (const [encoding, alignment] of [['utf8', 0], ['utf16le', 0], ['utf16le', 1]]) {
+    for (const offset of [boundary - 4 + alignment, boundary + 64 + alignment]) {
+      image.write(prefix.toUpperCase(), offset, encoding)
+      assert.throws(() => assertPrivate(image, remaps, 'fixture.exe'), /含本机编译路径/)
+      image.fill(0, offset)
+    }
+  }
+})
+
 test('PE checks accept x64 and reject a truncated or non-x64 executable', () => {
   const image = Buffer.alloc(128)
   image.writeUInt16LE(0x5a4d)
@@ -127,53 +141,38 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true }))
   const intermediate = join(root, 'build')
   const release = join(root, 'release')
-  const stock = join(root, 'stock-electron')
-  mkdirSync(join(stock, 'resources'), { recursive: true })
-  writeFileSync(join(stock, 'electron.exe'), 'stock')
-  writeFileSync(join(stock, 'LICENSE'), 'license')
-  writeFileSync(join(stock, 'resources', 'default_app.asar'), 'fixture app')
-
-  function verify(directory) {
-    if (readdirSync(directory).sort().join(',') !== 'LICENSE,electron.exe,resources' ||
-        readdirSync(join(directory, 'resources')).join(',') !== 'default_app.asar' ||
-        readFileSync(join(directory, 'electron.exe'), 'utf8') !== 'stock' ||
-        readFileSync(join(directory, 'LICENSE'), 'utf8') !== 'license' ||
-        readFileSync(join(directory, 'resources', 'default_app.asar'), 'utf8') !== 'fixture app') {
-      throw new Error('invalid fixture stock')
-    }
-    return 23
-  }
+  const run = (build) => withBuildLock(root, intermediate, build)
 
   const artifacts = (revision) => ({
     appBytes: Buffer.from(`portable ${revision}`),
     setupBytes: Buffer.from(`setup ${revision}`),
     importerBytes: Buffer.from(`importer ${revision}`),
-    stock,
   })
-  const run = (build) => withBuildLock(root, intermediate, build)
-  const publish = (revision, { move, verifyStock = verify } = {}) =>
-    run((workspace) => publishCandidate(root, workspace, artifacts(revision), verifyStock, move))
+  const publish = (revision, { move } = {}) =>
+    run((workspace) => publishCandidate(root, workspace, artifacts(revision), move))
   const outputBytes = () => fileNames.map((name) => readFileSync(join(release, name), 'utf8'))
-  return { root, intermediate, release, stock, verify, run, publish, outputBytes }
+  return { root, intermediate, release, artifacts, run, publish, outputBytes }
 }
 
 function denied() {
   return Object.assign(new Error('synthetic sharing violation'), { code: 'EPERM' })
 }
 
-test('publication keeps fixed names, preserves unrelated files and reuses the verified runtime', (t) => {
+test('publication writes only the fixed EXEs and leaves an existing legacy runtime alone', (t) => {
   const f = fixture(t)
   mkdirSync(join(f.release, 'historical'), { recursive: true })
   writeFileSync(join(f.release, 'historical', portable), 'historical copy')
   writeFileSync(join(f.release, 'builder-debug.yml'), 'keep')
-  const runtime = join(f.release, sidecar)
 
   f.publish(1)
   assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
-  f.verify(runtime)
-  const executable = join(runtime, 'electron.exe')
-  assert.equal(lstatSync(executable).nlink, 1)
+  assert.deepEqual(readdirSync(f.release).sort(), [...fileNames, 'builder-debug.yml', 'historical'].sort())
 
+  const runtime = join(f.release, sidecar)
+  const external = join(f.root, 'historical-runtime')
+  mkdirSync(external)
+  writeFileSync(join(external, 'marker'), 'old unowned runtime')
+  symlinkSync(external, runtime, 'junction')
   f.publish(2, { move(source, destination) {
     assert.notEqual(basename(source), sidecar)
     assert.notEqual(basename(destination), sidecar)
@@ -187,44 +186,13 @@ test('publication keeps fixed names, preserves unrelated files and reuses the ve
     renameSync(source, destination)
   } })
   assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+  assert.ok(lstatSync(runtime).isSymbolicLink())
+  assert.deepEqual(readdirSync(runtime), ['marker'])
+  assert.equal(readFileSync(join(runtime, 'marker'), 'utf8'), 'old unowned runtime')
   assert.equal(readFileSync(join(f.release, 'builder-debug.yml'), 'utf8'), 'keep')
   assert.equal(readFileSync(join(f.release, 'historical', portable), 'utf8'), 'historical copy')
   assert.deepEqual(readdirSync(f.release).sort(), [...fileNames, sidecar, 'builder-debug.yml', 'historical'].sort())
   assert.deepEqual(readdirSync(f.intermediate), [])
-})
-
-test('publication repairs stale managed runtime entries and retains exact stock including licenses', (t) => {
-  const f = fixture(t)
-  f.publish(1)
-  const runtime = join(f.release, sidecar)
-  writeFileSync(join(runtime, 'electron.exe'), 'stale')
-  rmSync(join(runtime, 'LICENSE'))
-
-  f.publish(2)
-  assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
-  assert.equal(f.verify(runtime), 23)
-  assert.equal(readFileSync(join(f.stock, 'electron.exe'), 'utf8'), 'stock')
-})
-
-test('publication rejects invalid stock or a bad staged copy before changing existing artifacts', (t) => {
-  const f = fixture(t)
-  f.publish(1)
-  const runtime = join(f.release, sidecar)
-  writeFileSync(join(runtime, 'electron.exe'), 'stale')
-  assert.throws(() => f.publish(2, { verifyStock(directory) {
-    if (basename(directory) === sidecar) {
-      if (directory === runtime) return f.verify(directory)
-      throw new Error('invalid staged runtime')
-    }
-    return f.verify(directory)
-  } }), /invalid staged runtime/)
-  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
-  assert.equal(readFileSync(join(runtime, 'electron.exe'), 'utf8'), 'stale')
-  assert.deepEqual(readdirSync(f.intermediate), [])
-
-  writeFileSync(join(f.stock, 'LICENSE'), 'invalid stock')
-  assert.throws(() => f.publish(3), /invalid fixture stock/)
-  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
 })
 
 test('an occupied old target restores previous moves and allows a normal retry', (t) => {
@@ -240,16 +208,17 @@ test('an occupied old target restores previous moves and allows a normal retry',
   assert.deepEqual(f.outputBytes(), ['portable 3', 'setup 3', 'importer 3'])
 })
 
-test('failed installation after moving new artifacts restores old executables and runtime', (t) => {
+test('failed installation after moving new artifacts restores old executables and preserves the legacy runtime', (t) => {
   const f = fixture(t)
   f.publish(1)
   const runtime = join(f.release, sidecar)
+  mkdirSync(runtime)
   writeFileSync(join(runtime, 'electron.exe'), 'old runtime')
 
   assert.throws(() => f.publish(2, { move(source, destination) {
-    if (destination === runtime && basename(join(source, '..')) === 'staged') throw denied()
+    if (destination === join(f.release, importer) && basename(join(source, '..')) === 'staged') throw denied()
     renameSync(source, destination)
-  } }), /无法替换 import-legacy-runtime（EPERM）。发布已回滚/)
+  } }), /无法替换 import-legacy\.exe（EPERM）。发布已回滚/)
   assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
   assert.equal(readFileSync(join(runtime, 'electron.exe'), 'utf8'), 'old runtime')
   assert.deepEqual(readdirSync(f.intermediate), [])
@@ -280,62 +249,6 @@ test('publication rejects linked release paths and conflicting output types', (t
   assert.throws(() => f.publish(2), /import-legacy.exe 的类型或链接/)
   assert.deepEqual(readdirSync(f.release), [importer])
 })
-
-test('publication protects unknown runtime contents and linked managed entries', (t) => {
-  const f = fixture(t)
-  f.publish(1)
-  const runtime = join(f.release, sidecar)
-  const extra = join(runtime, 'resources', 'user-file')
-  writeFileSync(extra, 'unrelated')
-  assert.throws(() => f.publish(2), /现有导入运行库含未托管文件或目录/)
-  assert.equal(readFileSync(extra, 'utf8'), 'unrelated')
-  rmSync(extra)
-
-  const executable = join(runtime, 'electron.exe')
-  rmSync(executable)
-  linkSync(join(f.stock, 'electron.exe'), executable)
-  assert.throws(() => f.publish(3), /electron.exe 的类型或链接/)
-  assert.equal(readFileSync(executable, 'utf8'), 'stock')
-  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
-})
-
-for (const timing of ['first move', 'backup move', 'final install']) {
-  test(`publication protects a user file added during ${timing}`, (t) => {
-    const f = fixture(t)
-    f.publish(1)
-    const runtime = join(f.release, sidecar)
-    const lock = join(f.intermediate, '.package-lock')
-    const backup = join(lock, 'backup', sidecar)
-    const userFile = (directory) => join(directory, 'resources', 'user-file')
-    writeFileSync(join(runtime, 'electron.exe'), 'stale')
-
-    let injected = false
-    try {
-      assert.throws(() => f.publish(2, { move(source, destination) {
-        if (!injected && timing === 'first move') {
-          writeFileSync(userFile(runtime), 'user data', { flag: 'wx' })
-          injected = true
-        }
-        renameSync(source, destination)
-        if ((timing === 'backup move' && destination === backup) ||
-            (timing === 'final install' && destination === runtime && source === join(lock, 'staged', sidecar))) {
-          writeFileSync(userFile(backup), 'user data', { flag: 'wx' })
-          injected = true
-        }
-      } }), /导入运行库备份.*package-lock.*backup/)
-    } finally {
-      assert.ok(injected, 'the fault injection ran')
-      const preserved = [runtime, backup].map(userFile).find(existsSync)
-      assert.ok(preserved, 'the injected user file survived publication cleanup')
-      assert.equal(readFileSync(preserved, 'utf8'), 'user data')
-    }
-
-    assert.equal(readFileSync(join(backup, 'electron.exe'), 'utf8'), 'stale')
-    assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
-    f.verify(runtime)
-    assert.throws(() => f.publish(3), /打包锁 .* 已存在/)
-  })
-}
 
 for (const conflict of ['portable directory', 'setup hard link', 'unexpected backup file']) {
   test(`publication retains the ${conflict} introduced after preflight`, (t) => {
@@ -417,6 +330,111 @@ test('the build lock rejects concurrent work and releases after a failed build',
   assert.throws(() => f.run(() => f.run(() => assert.fail('second build acquired lock'))), /打包锁 .* 已存在/)
   assert.deepEqual(readdirSync(f.intermediate), [])
   assert.equal(f.run(() => 'ran'), 'ran')
+})
+
+test('a failure before publication preserves unknown entries inside the build lock', (t) => {
+  const f = fixture(t)
+  const name = 'user-file'
+  assert.throws(() => f.run((workspace) => {
+    writeFileSync(join(workspace.path, name), 'unrelated')
+    throw new Error('build failed')
+  }), /build failed.*无法清理打包锁/)
+  assert.equal(readFileSync(join(f.intermediate, '.package-lock', name), 'utf8'), 'unrelated')
+  assert.throws(() => f.run(() => assert.fail('build acquired a recovery lock')), /打包锁 .* 已存在/)
+})
+
+function runtimeCheckFixture(t) {
+  const f = fixture(t)
+  const file = join(f.root, importer)
+  const artifacts = f.artifacts(2)
+  const env = { Systemroot: 'system-fixture', USERPROFILE: profile, TeMp: 'foreign-temp', TMP: 'foreign-tmp' }
+  writeFileSync(file, artifacts.importerBytes)
+  f.publish(1)
+  const checkAndPublish = (spawn) => f.run((workspace) => {
+    verifyImporterRuntime(file, artifacts.importerBytes, workspace, env, spawn)
+    assert.deepEqual(readdirSync(workspace.path), [])
+    return publishCandidate(f.root, workspace, artifacts)
+  })
+  return { ...f, file, checkAndPublish }
+}
+
+const marker = Buffer.from('STOCK_RUNTIME_OK\n')
+
+test('runtime check runs the exact importer under the lock with an isolated environment', (t) => {
+  const f = runtimeCheckFixture(t)
+  f.checkAndPublish((file, args, options) => {
+    const cwd = join(f.intermediate, '.package-lock', 'verify-runtime')
+    const temp = join(cwd, 'temp')
+    assert.equal(file, f.file)
+    assert.deepEqual(args, ['--verify-runtime'])
+    assert.equal(options.cwd, cwd)
+    assert.deepEqual(options.env, { SystemRoot: 'system-fixture', TEMP: temp, TMP: temp, SystemTemp: temp })
+    assert.equal(options.timeout, 120_000)
+    assert.equal(options.maxBuffer, 4096)
+    assert.equal(options.shell, false)
+    assert.equal(options.windowsHide, true)
+    assert.deepEqual(options.stdio, ['ignore', 'pipe', 'pipe'])
+    assert.deepEqual(readdirSync(cwd), ['temp'])
+    assert.deepEqual(readdirSync(temp), [])
+    assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+    assert.throws(() => f.run(() => assert.fail('second build acquired lock')), /打包锁 .* 已存在/)
+    const extracted = join(temp, 'stock')
+    mkdirSync(extracted)
+    writeFileSync(join(extracted, 'electron.exe'), 'fixture runtime')
+    rmSync(extracted, { recursive: true })
+    return { status: 0, stdout: marker }
+  })
+  assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+  assert.deepEqual(readdirSync(f.intermediate), [])
+})
+
+test('runtime check rejects errors and any stdout other than the exact success marker', (t) => {
+  const f = runtimeCheckFixture(t)
+  const failures = [
+    [{ error: { code: 'ETIMEDOUT' }, status: null, stdout: marker }, /ETIMEDOUT/],
+    [{ error: { code: 'ENOBUFS' }, status: null, stdout: marker }, /ENOBUFS/],
+    [{ status: null, signal: 'SIGTERM', stdout: marker }, /SIGTERM/],
+    [{ status: 1, stdout: marker }, /退出码 1/],
+    ...['', 'STOCK_RUNTIME_OK', 'STOCK_RUNTIME_OK\r\n', 'STOCK_RUNTIME_OK\nextra', ' STOCK_RUNTIME_OK\n'].map((value) =>
+      [{ status: 0, stdout: Buffer.from(value) }, /精确的成功标记/]),
+  ]
+  for (const [failure, expected] of failures) {
+    assert.throws(() => f.checkAndPublish(() => ({ ...failure, stderr: Buffer.from(profile) })), (error) => {
+      assert.match(error.message, expected)
+      assert.ok(!error.message.includes(profile))
+      return true
+    })
+    assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+    assert.deepEqual(readdirSync(f.intermediate), [])
+  }
+  f.checkAndPublish(() => ({ status: 0, stdout: marker }))
+  assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+})
+
+for (const location of ['cwd', 'TEMP']) {
+  test(`runtime check refuses publication if ${location} still contains files`, (t) => {
+    const f = runtimeCheckFixture(t)
+    let residue
+    assert.throws(() => f.checkAndPublish((_file, _args, options) => {
+      residue = join(location === 'cwd' ? options.cwd : options.env.TEMP, 'residue')
+      writeFileSync(residue, 'unexpected')
+      return { status: 0, stdout: marker }
+    }), /无法安全清理导入器自检工作区/)
+    assert.equal(readFileSync(residue, 'utf8'), 'unexpected')
+    assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+    assert.throws(() => f.run(() => assert.fail('build acquired a recovery lock')), /打包锁 .* 已存在/)
+  })
+}
+
+test('runtime check rejects changed executable bytes both before and after running', (t) => {
+  const f = runtimeCheckFixture(t)
+  assert.throws(() => f.checkAndPublish((file) => {
+    writeFileSync(file, 'changed during check')
+    return { status: 0, stdout: marker }
+  }), /与本次构建的字节不一致/)
+  assert.throws(() => f.checkAndPublish(() => assert.fail('ran changed executable')), /与本次构建的字节不一致/)
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+  assert.deepEqual(readdirSync(f.intermediate), [])
 })
 
 test('NSIS builds repeat in a clean output directory and restore prior contents on error', (t) => {

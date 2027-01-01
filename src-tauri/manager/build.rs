@@ -1,5 +1,39 @@
-#[cfg(feature = "desktop")]
 fn main() {
+    #[cfg(feature = "desktop")]
+    build_desktop();
+
+    #[cfg(feature = "legacy")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        embed_electron();
+    }
+}
+
+#[cfg(feature = "legacy")]
+fn embed_electron() {
+    const SCRIPT: &str = "../../scripts/rust/embed-electron.mjs";
+    println!("cargo:rerun-if-changed={SCRIPT}");
+    println!("cargo:rerun-if-changed=../../scripts/rust/stock-electron.mjs");
+    println!("cargo:rerun-if-changed=../../node_modules/electron/dist");
+    println!("cargo:rerun-if-env-changed=PATH");
+
+    let output = std::process::Command::new("node")
+        .arg(SCRIPT)
+        .output()
+        .expect("Node is required to embed the legacy importer runtime");
+    assert!(
+        output.status.success(),
+        "failed to embed stock Electron 45.8.2; check the Windows x64 installation and build output directory"
+    );
+    print!(
+        "{}",
+        String::from_utf8(output.stdout).expect("invalid Electron build input list")
+    );
+}
+
+#[cfg(feature = "desktop")]
+fn build_desktop() {
     const COMMANDS: &[&str] = &[
         "get_state",
         "get_standalone",
@@ -31,6 +65,3 @@ fn main() {
     )
     .expect("failed to build manager desktop resources");
 }
-
-#[cfg(not(feature = "desktop"))]
-fn main() {}

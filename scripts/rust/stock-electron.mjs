@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import {
+  closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync,
+} from 'node:fs'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -36,6 +38,37 @@ export function installedStockRoot() {
 }
 
 export function verifyStock(root) {
+  let bytes = 0
+  for (const chunk of stockContents(root)) bytes += chunk.length
+  return bytes
+}
+
+function* fileContents(path, info, hash) {
+  const file = openSync(path, 'r')
+  try {
+    const opened = fstatSync(file)
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) {
+      throw new Error('stock file changed before reading')
+    }
+
+    let remaining = info.size
+    while (remaining > 0) {
+      const chunk = Buffer.allocUnsafe(Math.min(remaining, 64 * 1024))
+      const count = readSync(file, chunk)
+      if (count === 0) throw new Error('stock file truncated while reading')
+      const contents = chunk.subarray(0, count)
+      remaining -= count
+      hash.update(contents)
+      yield contents
+    }
+    if (readSync(file, Buffer.alloc(1)) !== 0) throw new Error('stock file grew while reading')
+  } finally {
+    closeSync(file)
+  }
+}
+
+// Consume to completion to validate the exact file bytes emitted by this traversal.
+export function* stockContents(root, entries) {
   localDirectory(root)
   const resources = localDirectory(join(root, 'resources'))
   localFile(join(resources, 'default_app.asar'))
@@ -48,22 +81,26 @@ export function verifyStock(root) {
   // Same complete distribution identity as tests/electron/run.mjs.
   const hash = createHash('sha256')
   let bytes = 0
-  function visit(dir) {
+  function* visit(dir, parent) {
     for (const name of readdirSync(dir).sort()) {
+      if (!/^[ -~]+$/.test(name) || /[<>:"/\\|?*]|[ .]$/.test(name)) throw new Error('unsafe stock name')
       const path = join(dir, name)
-      const entryName = relative(root, path).replaceAll('\\', '/')
+      const entryName = parent ? `${parent}/${name}` : name
       const info = localEntry(path)
       if (info.isDirectory()) {
+        entries?.push([entryName, null])
         hash.update(JSON.stringify(['directory', entryName]) + '\n')
-        visit(path)
+        yield* visit(path, entryName)
       } else {
-        const file = readFileSync(path)
-        bytes += file.length
-        hash.update(JSON.stringify(['file', entryName, createHash('sha256').update(file).digest('hex')]) + '\n')
+        bytes += info.size
+        if (bytes > 375_096_692) throw new Error('unapproved distribution')
+        entries?.push([entryName, info.size])
+        const fileHash = createHash('sha256')
+        yield* fileContents(path, info, fileHash)
+        hash.update(JSON.stringify(['file', entryName, fileHash.digest('hex')]) + '\n')
       }
     }
   }
-  visit(root)
-  if (hash.digest('hex') !== approved) throw new Error('unapproved distribution')
-  return bytes
+  yield* visit(root, '')
+  if (bytes !== 375_096_692 || hash.digest('hex') !== approved) throw new Error('unapproved distribution')
 }
