@@ -1,6 +1,6 @@
 {
   "productName": "AliasMode Manager Rust",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "local.aliasmode.manager.rust",
   "build": {
     "frontendDist": "../../.runtime/rust-full/renderer"

@@ -3,23 +3,41 @@ name: Rust Windows Candidate Checks
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_build:
+        type: boolean
+        default: false
+    outputs:
+      source_commit:
+        description: Commit checked out for the release build
+        value: ${{ jobs.verify.outputs.source_commit }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-candidate-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ inputs.release_build && 'rust-release-build' || 'rust-candidate' }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.release_build }}
 
 jobs:
   verify:
     name: Verify Windows x64 candidate
     runs-on: windows-2025
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      source_commit: ${{ steps.version.outputs.source_commit }}
     env:
       RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
       CARGO_TARGET_DIR: ${{ github.workspace }}\.runtime\rust-full\target
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      RELEASE_FILES: |
+        release/AliasMode-Manager-x64-portable.exe
+        release/AliasMode-Manager-x64-setup.exe
+        release/import-legacy.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,7 +45,8 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24'
+          node-version: '>=24.15.0 <25'
+          architecture: x64
           package-manager-cache: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -39,6 +58,26 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec install-electron
 
+      - name: Check release version
+        id: version
+        if: inputs.release_build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw -LiteralPath 'src-tauri/manager/tauri.conf.json' | ConvertFrom-Json).version
+          $metadata = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc --manifest-path src-tauri/manager/Cargo.toml | ConvertFrom-Json
+          $manager = @($metadata.packages | Where-Object {
+            $_.id -ceq $metadata.resolve.root -and $_.name -ceq 'aliasmode-manager'
+          })
+          if (!$version -or $version -cne $tauriVersion -or $manager.Count -ne 1 -or $version -cne $manager[0].version) {
+            throw 'Expected the same version in package.json, Tauri configuration and the locked Cargo package.'
+          }
+          if ($env:GITHUB_REF_TYPE -ceq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Expected tag v$version from package.json."
+          }
+          $commit = git rev-parse HEAD
+          "source_commit=$commit" >> $env:GITHUB_OUTPUT
+
       - name: Verify synthetic cases
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -48,5 +87,33 @@ jobs:
           New-Item -ItemType Directory -Force -Path .runtime/rust-full | Out-Null
           cargo test --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/manager/Cargo.toml --no-default-features
 
+      - name: Verify release source
+        if: inputs.release_build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm lint:check
+          pnpm test:unit
+          pnpm test:integration
+
       - name: Build and verify Windows executables
         run: node scripts/rust/package.mjs
+
+      - name: Check release files
+        if: inputs.release_build
+        run: |
+          foreach ($path in ($env:RELEASE_FILES.Trim() -split '\r?\n')) {
+            $file = Get-Item -LiteralPath $path
+            if ($file -isnot [System.IO.FileInfo] -or $file.Name -cne (Split-Path -Leaf $path) -or
+                ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $file.Length -le 0) {
+              throw "Expected a nonempty regular file at $path."
+            }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release_build
+        with:
+          name: aliasmode-windows-x64
+          path: ${{ env.RELEASE_FILES }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
