@@ -7,8 +7,9 @@ import { fileURLToPath } from 'node:url'
 const project = realpathSync(fileURLToPath(new URL('../../', import.meta.url)))
 const args = process.argv.slice(2)
 const buildOnly = args.length === 1 && args[0] === '--build-only'
-const samples = args.length === 0 ? 10 : Number(/^--samples=([1-9]\d?)$/.exec(args[0])?.[1])
-assert(buildOnly || (args.length <= 1 && Number.isInteger(samples)), 'Use --build-only or --samples=N (1–99)')
+const longTray = args.length === 1 && args[0] === '--long-tray'
+const samples = longTray ? 1 : args.length === 0 ? 10 : Number(/^--samples=([1-9]\d?)$/.exec(args[0])?.[1])
+assert(buildOnly || (args.length <= 1 && Number.isInteger(samples)), 'Use --build-only, --long-tray, or --samples=N (1–99)')
 
 function localEntry(path) {
   const entry = lstatSync(path)
@@ -61,6 +62,7 @@ function launch(executable, profile) {
     USERPROFILE: directory(join(profile, 'home')), TMP: temp, TEMP: temp, TMPDIR: temp,
     PERFORMANCE_PROFILE: profile, PERFORMANCE_SITE: site,
     PERFORMANCE_START_MS: String(performance.timeOrigin + performance.now()),
+    ...(longTray && { PERFORMANCE_LONG_TRAY: '1' }),
   }
   const child = spawn(executable, [
     fileURLToPath(new URL('./electron.cjs', import.meta.url)),
@@ -76,7 +78,7 @@ function launch(executable, profile) {
     const timeout = setTimeout(() => {
       timedOut = true
       if (child.exitCode === null && child.signalCode === null) child.kill()
-    }, 30_000)
+    }, longTray ? 45_000 : 30_000)
     child.once('error', error => { clearTimeout(timeout); reject(error) })
     child.once('close', code => {
       clearTimeout(timeout)
@@ -89,6 +91,7 @@ function launch(executable, profile) {
       try {
         const result = JSON.parse(stdout)
         assert(Number.isFinite(result.quitRequestedMs), 'Missing explicit quit marker')
+        if (longTray) assert.equal(result.traySettleMs, 15_000, 'Invalid long-tray settle time')
         result.quitToExitMs = performance.timeOrigin + performance.now() - result.quitRequestedMs
         delete result.quitRequestedMs
         resolveSample(result)
@@ -140,6 +143,7 @@ if (buildOnly) {
   console.log(JSON.stringify({
     samples,
     idleSettleMs: 1000,
+    ...(longTray && { traySettleMs: runs[0].traySettleMs }),
     idleIntervalMs: 1250,
     elapsed: Object.fromEntries(timings.map(key => [key, summarize(runs.map(result => result[key]))])),
     ...Object.fromEntries(['open', 'tray'].map(state => [

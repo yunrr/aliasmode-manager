@@ -1,0 +1,17 @@
+{
+  "identifier": "m1-preview",
+  "description": "Local synthetic preview and test probes",
+  "webviews": [
+    "preview-*"
+  ],
+  "local": true,
+  "platforms": [
+    "windows"
+  ],
+  "permissions": [
+    "allow-preview-ready",
+    "allow-synthetic-snapshot",
+    "allow-synthetic-stream",
+    "allow-stream-ack"
+  ]
+}

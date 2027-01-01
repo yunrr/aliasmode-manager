@@ -1,0 +1,24 @@
+{
+  "productName": "AliasMode M1",
+  "version": "0.1.0",
+  "identifier": "com.aliasmode.manager.m1",
+  "build": {
+    "frontendDist": "../.runtime/performance/renderer"
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": [
+        "m1-preview"
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../resources/icon.ico"
+    ]
+  }
+}

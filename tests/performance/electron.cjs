@@ -82,8 +82,8 @@ function tree() {
   return new Map(processes.map(metric => [metric.pid + ':' + metric.creationTime, metric]))
 }
 
-async function idle() {
-  await delay(1000)
+async function idle(settleMs = 1000) {
+  await delay(settleMs)
   for (let rejectedIntervals = 0; rejectedIntervals < maxIdleAttempts; rejectedIntervals++) {
     const before = tree()
     const start = performance.now()
@@ -183,7 +183,8 @@ async function run() {
   assert(!trayDestroyed && shutdowns === 0 && !BrowserWindow.getAllWindows().some(window => window.isVisible()), 'Window did not close to tray')
 
   phase = 'tray-idle'
-  const trayIdle = await idle()
+  const traySettleMs = process.env.PERFORMANCE_LONG_TRAY === '1' ? 15_000 : undefined
+  const trayIdle = await idle(traySettleMs)
 
   phase = 'restore'
   const restored = once(windows, 'show')
@@ -201,7 +202,7 @@ async function run() {
       process.exitCode = 1
       return
     }
-    writeSync(1, JSON.stringify({ startupMs, closeToTrayMs, restoreMs, quitRequestedMs, open, tray: trayIdle }) + '\n')
+    writeSync(1, JSON.stringify({ startupMs, closeToTrayMs, restoreMs, quitRequestedMs, open, tray: trayIdle, traySettleMs }) + '\n')
   })
   tray.quit()
 }
