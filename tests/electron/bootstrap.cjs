@@ -58,7 +58,9 @@ try {
   }
   const allowedChannels = new Set([
     'get-state', 'get-standalone', 'manage-standalone', 'save-binding', 'select-node', 'delete-binding',
-    'ping-nodes', 'save-subscription', 'delete-subscription', 'update-subscriptions',
+    'wait-binding-apply', 'rename-binding-group', 'set-ping-url', 'move-binding', 'ping-nodes',
+    'save-subscription', 'delete-subscription', 'update-subscriptions', 'set-subscription-route',
+    'ping-nodes-with-progress',
   ].map(name => `manager:${name}`))
   const observedChannels = new Set()
   // TEST BOUNDARY ONLY, not network or core integration evidence or a production test hook.

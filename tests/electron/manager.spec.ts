@@ -149,8 +149,13 @@ test('desktop security, independent drafts and encrypted restart in a synthetic-
       })
       await test.step('navigation.wait', async () => { await page.waitForTimeout(150) })
       await test.step('navigation.assert-document', async () => {
-        expect(page.url() === documentUrl).toBe(true)
-        await expect(page.getByText('合成数据 · 交互预览')).toHaveCount(0)
+        expect(await page.evaluate(expected => {
+          const badge = document.querySelector('.demo-badge')
+          const text = document.body.textContent?.replace(/\s+/g, ' ')
+          return window.location.href === expected && document.querySelectorAll('#t08-untrusted-link').length === 1 &&
+            badge?.textContent?.trim() === '桌面 · 独立运行' &&
+            text !== undefined && !text.includes('合成数据 · 交互预览')
+        }, documentUrl)).toBe(true)
       })
       await test.step('popup.open', async () => {
         await page.evaluate(() => { document.getElementById('t08-untrusted-link')?.remove(); window.open('about:blank') })
