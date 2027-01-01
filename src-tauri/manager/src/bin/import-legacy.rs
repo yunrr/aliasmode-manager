@@ -1,12 +1,24 @@
+#![cfg_attr(
+    all(windows, target_arch = "x86_64", not(test)),
+    windows_subsystem = "windows"
+)]
+
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[path = "import-legacy"]
 mod migration {
     mod cleanup;
+    mod launch;
+
+    #[cfg(not(test))]
+    pub(super) use launch::entry;
 
     use aliasmode_manager::model::{validate_preferences, validate_state, Preferences, State};
     use aliasmode_manager::store::Store;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use cleanup::{Cleanup, Confirmation, LegacyRecord, MigrationError};
+    #[cfg(test)]
+    use cleanup::Cleanup;
+    use cleanup::{Confirmation, LegacyRecord, MigrationError};
+    use launch::Outcome;
     use serde::{de::DeserializeOwned, Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::ffi::{OsStr, OsString};
@@ -655,7 +667,7 @@ mod migration {
         local: &Path,
         distribution: &Path,
         confirm: impl FnOnce([bool; 2]) -> Confirmation,
-    ) -> Result<Cleanup, MigrationError> {
+    ) -> Result<Outcome, MigrationError> {
         let roaming = Directory::open(roaming).map_err(|_| "LEGACY_PROFILE_INVALID")?;
         let local = Directory::open(local).map_err(|_| "DESTINATION_FAILED")?;
         let source = Directory::open(&roaming.path.join(LEGACY_NAME))
@@ -726,7 +738,7 @@ mod migration {
             .map_err(destination_error)?;
         verify_pair(&store, expected)?;
         if !present.contains(&true) {
-            return Ok(Cleanup::Kept);
+            return Ok(Outcome::NoRecords);
         }
         let confirmation = confirm(present);
         with_verified_destination(&destination, &store, expected, |store_root| {
@@ -739,6 +751,7 @@ mod migration {
                 cleanup::set_disposition,
             )
         })
+        .map(Outcome::Imported)
     }
 
     #[cfg(test)]
@@ -867,7 +880,7 @@ mod migration {
                     Confirmation::Keep
                 })
             };
-            assert!(matches!(keep(), Ok(Cleanup::Kept)));
+            assert!(matches!(keep(), Ok(Outcome::Imported(Cleanup::Kept))));
             let store = Store::open(&destination).expect("reopen published destination");
             assert!(
                 digest_for(&store) == expected,
@@ -882,7 +895,7 @@ mod migration {
                 "migration changed the legacy profile"
             );
 
-            assert!(matches!(keep(), Ok(Cleanup::Kept)));
+            assert!(matches!(keep(), Ok(Outcome::Imported(Cleanup::Kept))));
             assert!(
                 bytes(&pair_path) == committed,
                 "retry rewrote the destination"
@@ -954,10 +967,10 @@ mod migration {
                     assert_eq!(present, [true; 2]);
                     Confirmation::Delete
                 }),
-                Ok(Cleanup::Unfinished(
+                Ok(Outcome::Imported(Cleanup::Unfinished(
                     "LEGACY_CLEANUP_ACCESS",
                     [Some(Present), Some(Present)],
-                ))
+                )))
             );
             drop(reader);
             assert_eq!(SOURCE_FILES.map(|name| bytes(&source.join(name))), original);
@@ -984,7 +997,7 @@ mod migration {
                     }
                     Confirmation::Delete
                 }),
-                Ok(Cleanup::Removed)
+                Ok(Outcome::Imported(Cleanup::Removed))
             );
             for name in RECORDS {
                 require_absent(&source.join(name), "record still exists after consent").unwrap();
@@ -1005,7 +1018,7 @@ mod migration {
                     assert_eq!(present, [false, true]);
                     Confirmation::Delete
                 }),
-                Ok(Cleanup::Removed)
+                Ok(Outcome::Imported(Cleanup::Removed))
             );
             let single = Store::open(&single_local.join(APP_ID).join("data")).unwrap();
             let (default_state, prefs) = single.read().unwrap();
@@ -1026,7 +1039,7 @@ mod migration {
                 super::migrate(&roaming, &empty_local, &distribution, |_| panic!(
                     "no records"
                 )),
-                Ok(Cleanup::Kept)
+                Ok(Outcome::NoRecords)
             );
             let empty = Store::open(&empty_local.join(APP_ID).join("data")).unwrap();
             let (state, prefs) = empty.read().unwrap();
@@ -1045,33 +1058,13 @@ mod migration {
     }
 
     #[cfg(not(test))]
-    pub fn entry() -> Result<()> {
+    fn migrate_current_user(distribution: &Path) -> Result<Outcome, MigrationError> {
         use std::ptr::null_mut;
         use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{
             FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
         };
 
-        let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() != Some(OsStr::new("--electron-dist")) {
-            return Err(
-                "USAGE: import-legacy --electron-dist <absolute-stock-electron-45.8.2-directory>",
-            );
-        }
-        let distribution = args
-            .next()
-            .map(PathBuf::from)
-            .ok_or("ELECTRON_DIST_INVALID")?;
-        if args.next().is_some() || !distribution.is_absolute() {
-            return Err("ELECTRON_DIST_INVALID");
-        }
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_YESNO};
-        if cleanup::dialog(
-            "要导入当前 Windows 用户的旧版 AliasMode Manager 配置吗？\n\n请先退出两个版本并断开网络。若可能需要回退，请先备份旧配置。导入并核验成功后，将另行询问是否删除本次导入的旧配置。",
-            MB_YESNO | MB_DEFBUTTON2,
-        ) != IDYES {
-            return Err("MIGRATION_CANCELLED");
-        }
         let folder = |id: &_| -> Result<PathBuf> {
             let mut result = null_mut();
             // SAFETY: The known-folder ID and output pointer are valid. Use the calling user's token.
@@ -1091,31 +1084,19 @@ mod migration {
             }
         };
         let _mutex = SourceLock::acquire(LEGACY_NAME)?;
-        let result = migrate(
+        // The startup fence is released on return, before the final notice.
+        migrate(
             &folder(&FOLDERID_RoamingAppData)?,
             &folder(&FOLDERID_LocalAppData)?,
-            &distribution,
+            distribution,
             cleanup::confirm_dialog,
-        );
-        // Release the old profile startup fence before showing an informational warning.
-        drop(_mutex);
-        result.map_err(MigrationError::report)?.report();
-        Ok(())
+        )
     }
 }
 
 #[cfg(all(windows, target_arch = "x86_64", not(test)))]
 fn main() -> std::process::ExitCode {
-    match migration::entry() {
-        Ok(()) => {
-            println!("MIGRATION_COMPLETE");
-            std::process::ExitCode::SUCCESS
-        }
-        Err(code) => {
-            eprintln!("{code}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+    migration::entry()
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]

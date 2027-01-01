@@ -19,7 +19,6 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
       CARGO_TARGET_DIR: ${{ github.workspace }}\.runtime\rust-full\target
-      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,13 +37,14 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
           pnpm install --frozen-lockfile
+          pnpm exec install-electron
 
       - name: Verify synthetic cases
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           pnpm typecheck
           pnpm exec vitest run --project renderer tests/unit/renderer/tauri.test.tsx
-          node --test tests/rust/candidate/package.test.mjs
+          node --test tests/rust/candidate/stock.test.mjs tests/rust/candidate/package.test.mjs
           New-Item -ItemType Directory -Force -Path .runtime/rust-full | Out-Null
           cargo test --locked --target x86_64-pc-windows-msvc --manifest-path src-tauri/manager/Cargo.toml --no-default-features
 

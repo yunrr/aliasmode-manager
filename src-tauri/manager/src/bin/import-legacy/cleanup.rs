@@ -284,9 +284,7 @@ fn finish(
 
 #[cfg(not(test))]
 pub(super) fn dialog(text: &str, flags: u32) -> i32 {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONWARNING, MB_SETFOREGROUND,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_SETFOREGROUND};
 
     let text = wide(text);
     let title = wide("AliasMode Manager 迁移");
@@ -296,7 +294,7 @@ pub(super) fn dialog(text: &str, flags: u32) -> i32 {
             std::ptr::null_mut(),
             text.as_ptr(),
             title.as_ptr(),
-            flags | MB_ICONWARNING | MB_SETFOREGROUND,
+            flags | MB_SETFOREGROUND,
         )
     }
 }
@@ -304,7 +302,7 @@ pub(super) fn dialog(text: &str, flags: u32) -> i32 {
 #[cfg(not(test))]
 pub(super) fn confirm_dialog(present: [bool; 2]) -> Confirmation {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDCANCEL, IDNO, IDYES, MB_DEFBUTTON2, MB_YESNOCANCEL,
+        IDCANCEL, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNOCANCEL,
     };
     let names = RECORDS
         .into_iter()
@@ -315,7 +313,7 @@ pub(super) fn confirm_dialog(present: [bool; 2]) -> Confirmation {
     let prompt = format!(
         "导入已成功，并已读回核验。是否永久删除本次导入的旧配置文件？\n\n{names}\n\n删除后，旧版无法再读取这些配置。旧程序和缓存会保留。\n\n未备份且可能回退，请选“否”。备份后可重新运行导入器。选“否”或取消会保留旧配置，导入仍成功。"
     );
-    match dialog(&prompt, MB_YESNOCANCEL | MB_DEFBUTTON2) {
+    match dialog(&prompt, MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING) {
         IDYES => Confirmation::Delete,
         IDNO | IDCANCEL => Confirmation::Keep,
         _ => Confirmation::Unavailable,
@@ -341,51 +339,74 @@ impl Cleanup {
     }
 }
 
+pub(super) const ROLLBACK_CODE: &str = "DESTINATION_VERIFY_ROLLBACK_FAILED";
+pub(super) const ROLLBACK_ADVICE: &str =
+    "请先检查新版和旧版配置。若要回退，请用自己的备份恢复缺失文件。";
+
 #[cfg(not(test))]
 impl MigrationError {
     pub(super) fn report(self) -> &'static str {
-        use windows_sys::Win32::UI::WindowsAndMessaging::MB_OK;
+        use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
         match self {
             Self::Code(code) => {
                 if code == "DESTINATION_VERIFY_FAILED" {
                     let message = "新版配置核验失败。旧配置未删除。请检查新版配置后再重试。";
                     eprintln!("{message}");
-                    dialog(message, MB_OK);
+                    dialog(message, MB_ICONWARNING);
                 }
                 code
             }
             Self::DestinationRollbackFailed(status) => {
-                let code = "DESTINATION_VERIFY_ROLLBACK_FAILED";
                 let message = "新版配置核验失败，部分旧配置的删除标记无法撤销。";
                 eprintln!("{message}");
-                report_status(
-                    message,
-                    code,
-                    status,
-                    "请先检查新版和旧版配置。若要回退，请用自己的备份恢复缺失文件。",
-                );
-                code
+                report_status(message, ROLLBACK_CODE, status, ROLLBACK_ADVICE);
+                ROLLBACK_CODE
             }
         }
     }
 }
 
-#[cfg(not(test))]
-fn report_status(header: &str, code: &str, status: [Option<RecordStatus>; 2], advice: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::MB_OK;
+fn observed_records(
+    status: [Option<RecordStatus>; 2],
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    RECORDS
+        .into_iter()
+        .zip(status)
+        .filter_map(|(name, status)| {
+            let (token, label) = match status? {
+                RecordStatus::Absent => ("ABSENT", "文件已不存在"),
+                RecordStatus::Present => ("PRESENT", "文件名仍存在"),
+                RecordStatus::Unknown => ("UNKNOWN", "无法确认"),
+            };
+            Some((name, token, label))
+        })
+}
+
+pub(super) fn status_message(
+    header: &str,
+    code: &str,
+    status: [Option<RecordStatus>; 2],
+    advice: &str,
+) -> String {
     let mut message = format!("{header}\n{code}\n");
-    for (name, status) in RECORDS.into_iter().zip(status) {
-        let Some(status) = status else { continue };
-        let (code, label) = match status {
-            RecordStatus::Absent => ("ABSENT", "文件已不存在"),
-            RecordStatus::Present => ("PRESENT", "文件名仍存在"),
-            RecordStatus::Unknown => ("UNKNOWN", "无法确认"),
-        };
-        eprintln!("{name} {code}");
+    for (name, _, label) in observed_records(status) {
         message.push_str(&format!("\n{name}  {label}"));
     }
     message.push_str(&format!("\n\n{advice}"));
-    dialog(&message, MB_OK);
+    message
+}
+
+#[cfg(not(test))]
+fn report_status(header: &str, code: &str, status: [Option<RecordStatus>; 2], advice: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
+
+    for (name, token, _) in observed_records(status) {
+        eprintln!("{name} {token}");
+    }
+    dialog(
+        &status_message(header, code, status, advice),
+        MB_ICONWARNING,
+    );
 }
 
 #[cfg(test)]

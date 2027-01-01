@@ -1,20 +1,22 @@
 import { spawnSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
-import { basename, join, relative, resolve, sep } from 'node:path'
+import { createHash } from 'node:crypto'
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { ensureDirectory, publishCandidate, withBuildLock, withFreshNsis } from './publish.mjs'
+import { installedStockRoot, verifyStock } from './stock-electron.mjs'
 
 const root = resolve(fileURLToPath(new URL('../../', import.meta.url)))
 const manager = join(root, 'src-tauri', 'manager')
 const runtime = join(root, '.runtime', 'rust-full')
-const candidateRoot = join(root, '.validation', 'rust-candidate')
 const target = 'x86_64-pc-windows-msvc'
 const app = 'aliasmode-manager'
 const importer = 'import-legacy'
 const binName = `${app}.exe`
 const cargoTargetDir = join(runtime, 'target')
-const release = join(cargoTargetDir, target, 'release')
-const nsisDir = join(release, 'bundle', 'nsis')
+const cargoRelease = join(cargoTargetDir, target, 'release')
+const nsisDir = join(cargoRelease, 'bundle', 'nsis')
 const bufferLimit = 32 * 1024 * 1024
 const cargoFlagSeparator = '\u001f'
 const awsLcCflags = `AWS_LC_SYS_CFLAGS_${target.replaceAll('-', '_')}`
@@ -103,16 +105,6 @@ function assertIdentical(actual, expected, label) {
   if (!actual.equals(expected)) throw new Error(`${label} 与本次构建的字节不一致。`)
 }
 
-function ensureDirectory(path) {
-  let current = root
-  for (const segment of relative(root, path).split(sep)) {
-    current = join(current, segment)
-    const entry = lstatSync(current, { throwIfNoEntry: false })
-    if (!entry) mkdirSync(current)
-    else if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error('候选输出路径必须是工作区内的普通目录。')
-  }
-}
-
 function readArtifact(file) {
   const info = lstatSync(file, { throwIfNoEntry: false })
   if (!info?.isFile() || info.size === 0) throw new Error(`${basename(file)} 缺失或不是非空普通文件。`)
@@ -153,13 +145,13 @@ function invoke(command, args, { cwd, env, remaps, label, output = 'log', shell 
   printDiagnostics(result.stderr?.toString('utf8') ?? '', remaps)
   if (output === 'log') printDiagnostics(result.stdout?.toString('utf8') ?? '', remaps)
   if (result.error || result.status !== 0) {
-    throw new Error(`${label} 失败（${result.error?.code ?? result.signal ?? `退出码 ${result.status}`}）。`)
+    throw new Error(`${label} 失败（${result.error?.code ?? result.signal ?? `退出码 ${result.status}`}）。`, { cause: result.error })
   }
   return result.stdout
 }
 
 function buildBinary(name, feature, options) {
-  const file = join(release, `${name}.exe`)
+  const file = join(cargoRelease, `${name}.exe`)
   const messages = invoke('cargo', [
     'build', '--locked', '--release', '--target', target, '--no-default-features',
     '--features', feature, '--bin', name, '--message-format=json-render-diagnostics',
@@ -181,21 +173,48 @@ function buildBinary(name, feature, options) {
   return bytes
 }
 
-function prepareNsisOutput(retry) {
-  ensureDirectory(nsisDir)
-  if (readdirSync(nsisDir).length === 0) return
-  if (!retry) throw new Error('NSIS 输出目录已有文件。确认没有其他构建后，用 --retry 保留旧输出并重新打包。')
-  renameSync(nsisDir, `${nsisDir}-previous-${randomUUID()}`)
+function stageBundled7Zip(project, workspace) {
+  const modules = join(project, 'node_modules')
+  let manifest = join(project, 'package.json')
+  try {
+    if (relative(modules, realpathSync(modules)) !== '') throw new Error('linked modules')
+    for (const dependency of ['electron-builder', 'app-builder-lib', 'electron-winstaller']) {
+      manifest = realpathSync(createRequire(manifest).resolve(`${dependency}/package.json`))
+      const location = relative(modules, manifest)
+      if (isAbsolute(location) || location === '..' || location.startsWith(`..${sep}`)) throw new Error('external dependency')
+    }
+    const vendor = join(dirname(manifest), 'vendor')
+    if (relative(vendor, realpathSync(vendor)) !== '') throw new Error('linked vendor')
+    const directory = join(workspace.path, '7zip')
+    mkdirSync(directory)
+    // The bundled EXE loads its NSIS format handlers from the adjacent 7z.dll.
+    for (const extension of ['exe', 'dll']) {
+      const source = join(vendor, `7z-x64.${extension}`)
+      const info = lstatSync(source)
+      if (!info.isFile() || info.size === 0) throw new Error('invalid vendor component')
+      copyFileSync(source, join(directory, `7z.${extension}`), constants.COPYFILE_EXCL)
+    }
+    return join(directory, '7z.exe')
+  } catch (error) {
+    throw new Error('未找到系统 7-Zip，且项目依赖中的 7z-x64.exe 或 7z-x64.dll 不可用。', { cause: error })
+  }
 }
 
-function nsisInspector(options) {
+export function nsisInspector(project, workspace, options, run = invoke) {
   const programFiles = options.env.ProgramFiles
   const default7Zip = programFiles && join(programFiles, '7-Zip', '7z.exe')
-  const command = default7Zip && existsSync(default7Zip) ? default7Zip : '7z.exe'
-  const formats = invoke(command, ['i', '-sccUTF-8'], {
-    ...options, label: '7-Zip 格式检查', output: 'capture',
-  })
-  if (!/\bNsis\b/i.test(formats.toString('utf8'))) throw new Error('候选打包需要支持 NSIS 的完整版 7-Zip。')
+  let command = default7Zip && existsSync(default7Zip) ? default7Zip : '7z.exe'
+  const inspect = { ...options, label: '7-Zip 格式检查', output: 'capture' }
+  const formatsFor = (file) => run(file, ['i', '-sccUTF-8'], inspect).toString('utf8')
+  let formats
+  try {
+    formats = formatsFor(command)
+  } catch (error) {
+    if (error.cause?.code !== 'ENOENT') throw error
+    command = stageBundled7Zip(project, workspace)
+    formats = formatsFor(command)
+  }
+  if (!/\bNsis\b/i.test(formats)) throw new Error('候选打包需要支持 NSIS 的完整版 7-Zip。')
   return command
 }
 
@@ -211,32 +230,19 @@ function verifyNsis(command, file, expected, options) {
   assertIdentical(packedApp, expected, 'NSIS 内的主程序')
 }
 
-export function candidateArtifacts(directory, { appBytes, setupName, setupBytes, importerBytes }) {
-  return [
-    [join(directory, 'AliasMode-Manager-x64-portable.exe'), appBytes],
-    [join(directory, setupName), setupBytes],
-    [join(directory, `${importer}.exe`), importerBytes],
-  ]
-}
-
-function publishCandidate(artifacts) {
-  ensureDirectory(candidateRoot)
-  const id = randomUUID()
-  const staging = join(candidateRoot, `.pending-${id}`)
-  const output = join(candidateRoot, id)
-  const files = candidateArtifacts(output, artifacts)
-  mkdirSync(staging)
-  for (const [destination, bytes] of files) {
-    const name = basename(destination)
-    const file = join(staging, name)
-    writeFileSync(file, bytes, { flag: 'wx' })
-    assertIdentical(readArtifact(file), bytes, name)
-  }
-  renameSync(staging, output)
-  for (const [destination, bytes] of files) {
-    const digest = createHash('sha256').update(bytes).digest('hex')
-    console.log(`${digest}  ${relative(root, destination)}`)
-  }
+function buildInstaller(sevenZip, version, appBytes, options) {
+  // 命令为固定字面量，Windows 上通过 shell 解析 pnpm 的命令入口。
+  invoke('pnpm exec tauri bundle --ci --no-sign -b nsis --no-binary-patching --features desktop --target x86_64-pc-windows-msvc', [], {
+    ...options, cwd: manager, label: 'Tauri NSIS 打包', shell: true,
+  })
+  const setupName = selectInstaller(readdirSync(nsisDir), version)
+  const setupPath = join(nsisDir, setupName)
+  const setupBytes = readArtifact(setupPath)
+  assertPrivate(setupBytes, options.remaps, 'NSIS 安装器')
+  assertIdentical(readArtifact(join(cargoRelease, binName)), appBytes, 'Tauri 打包后的主程序')
+  verifyNsis(sevenZip, setupPath, appBytes, options)
+  assertIdentical(readArtifact(setupPath), setupBytes, '核验后的 NSIS 安装器')
+  return setupBytes
 }
 
 function main(args) {
@@ -249,32 +255,31 @@ function main(args) {
   const remaps = pathRemaps(process.env.USERPROFILE, root, process.env.CARGO_HOME)
   const env = buildEnvironment(process.env, remaps, cargoTargetDir)
   const options = { cwd: root, remaps, env }
-  ensureDirectory(cargoTargetDir)
-  ensureDirectory(join(runtime, 'renderer'))
-  const buildRenderer = () => invoke('pnpm run rust:renderer', [], { ...options, label: '隔离渲染器构建', shell: true })
-  if (flag === '--build-desktop-test') {
+  withBuildLock(root, runtime, (workspace) => {
+    ensureDirectory(root, cargoRelease)
+    ensureDirectory(root, join(runtime, 'renderer'))
+    const buildRenderer = () => invoke('pnpm run rust:renderer', [], { ...options, label: '隔离渲染器构建', shell: true })
+    if (flag === '--build-desktop-test') {
+      buildRenderer()
+      buildBinary(app, 'desktop-test', options)
+      console.log(relative(root, join(cargoRelease, binName)))
+      return
+    }
+
+    const stock = installedStockRoot()
+    if (!stock) throw new Error('缺少已锁定的 Electron 45.8.2 Windows x64 运行库。请先安装工作区依赖及 Electron 二进制。')
+    const sevenZip = nsisInspector(root, workspace, options)
     buildRenderer()
-    buildBinary(app, 'desktop-test', options)
-    console.log(relative(root, join(release, binName)))
-    return
-  }
-  const sevenZip = nsisInspector(options)
-  prepareNsisOutput(flag === '--retry')
-  buildRenderer()
-  const appBytes = buildBinary(app, 'desktop', options)
-  const importerBytes = buildBinary(importer, 'legacy', options)
-  // 命令为固定字面量，Windows 上通过 shell 解析 pnpm 的命令入口。
-  invoke('pnpm exec tauri bundle --ci --no-sign -b nsis --no-binary-patching --features desktop --target x86_64-pc-windows-msvc', [], {
-    ...options, cwd: manager, label: 'Tauri NSIS 打包', shell: true,
+    const appBytes = buildBinary(app, 'desktop', options)
+    const importerBytes = buildBinary(importer, 'legacy', options)
+    const setupBytes = withFreshNsis(root, nsisDir, workspace, () => buildInstaller(sevenZip, version, appBytes, options))
+    const published = publishCandidate(root, workspace, { appBytes, setupBytes, importerBytes, stock }, verifyStock)
+    for (const [destination, bytes] of published.files) {
+      const digest = createHash('sha256').update(bytes).digest('hex')
+      console.log(`${digest}  ${relative(root, destination)}`)
+    }
+    console.log(`${published.bytes} bytes  ${relative(root, published.runtime)}`)
   })
-  const setupName = selectInstaller(readdirSync(nsisDir), version)
-  const setupPath = join(nsisDir, setupName)
-  const setupBytes = readArtifact(setupPath)
-  assertPrivate(setupBytes, remaps, 'NSIS 安装器')
-  assertIdentical(readArtifact(join(release, binName)), appBytes, 'Tauri 打包后的主程序')
-  verifyNsis(sevenZip, setupPath, appBytes, options)
-  assertIdentical(readArtifact(setupPath), setupBytes, '核验后的 NSIS 安装器')
-  publishCandidate({ appBytes, setupName, setupBytes, importerBytes })
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

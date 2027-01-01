@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict'
-import { join } from 'node:path'
-import test from 'node:test'
 import {
-  appEntry, assertPrivate, assertWindowsX64, buildEnvironment, candidateArtifacts, pathRemaps, selectInstaller,
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs'
+import { basename, join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  appEntry, assertPrivate, assertWindowsX64, buildEnvironment, nsisInspector, pathRemaps, selectInstaller,
 } from '../../../scripts/rust/package.mjs'
+import { ensureDirectory, publishCandidate, withBuildLock, withFreshNsis } from '../../../scripts/rust/publish.mjs'
 
 const profile = 'C:\\SyntheticUser\\Profile'
 const repository = 'D:\\Synthetic Workspace\\项目'
@@ -98,20 +103,6 @@ test('installer selection requires one x64 current-version output', () => {
   assert.throws(() => selectInstaller([current.replace('x64', 'arm64')], '0.1.0'))
 })
 
-test('candidate publication maps the portable name, installer and standalone importer to their build bytes', () => {
-  const directory = join('.validation', 'rust-candidate', 'fixture-batch')
-  const setupName = 'AliasMode Manager Rust_0.1.0_x64-setup.exe'
-  const appBytes = Buffer.from([0x01, 0x00])
-  const setupBytes = Buffer.from([0x02, 0x00])
-  const importerBytes = Buffer.from([0x03, 0x00])
-
-  assert.deepEqual(candidateArtifacts(directory, { appBytes, setupName, setupBytes, importerBytes }), [
-    [join(directory, 'AliasMode-Manager-x64-portable.exe'), appBytes],
-    [join(directory, setupName), setupBytes],
-    [join(directory, 'import-legacy.exe'), importerBytes],
-  ])
-})
-
 test('NSIS inspection finds the sole main executable and rejects bundled helpers', () => {
   const app = '$INSTDIR\\aliasmode-manager.exe'
   const listing = `Path = ${app}\r\nSize = 123\r\n\r\nPath = $PLUGINSDIR\\System.dll\r\nPath = uninstall.exe\r\n`
@@ -120,4 +111,474 @@ test('NSIS inspection finds the sole main executable and rejects bundled helpers
   assert.throws(() => appEntry(`${listing}Path = import-legacy.exe\r\n`))
   assert.throws(() => appEntry(`${listing}Path = another/aliasmode-manager.exe\r\n`))
   assert.throws(() => appEntry('Path = uninstall.exe\r\n'))
+})
+
+const project = fileURLToPath(new URL('../../../', import.meta.url))
+const testDirectory = join(project, '.runtime', 'rust-full', 'package-tests')
+const portable = 'AliasMode-Manager-x64-portable.exe'
+const installer = 'AliasMode-Manager-x64-setup.exe'
+const importer = 'import-legacy.exe'
+const sidecar = 'import-legacy-runtime'
+const fileNames = [portable, installer, importer]
+
+function fixture(t) {
+  ensureDirectory(project, testDirectory)
+  const root = mkdtempSync(join(testDirectory, 'pack-'))
+  t.after(() => rmSync(root, { recursive: true }))
+  const intermediate = join(root, 'build')
+  const release = join(root, 'release')
+  const stock = join(root, 'stock-electron')
+  mkdirSync(join(stock, 'resources'), { recursive: true })
+  writeFileSync(join(stock, 'electron.exe'), 'stock')
+  writeFileSync(join(stock, 'LICENSE'), 'license')
+  writeFileSync(join(stock, 'resources', 'default_app.asar'), 'fixture app')
+
+  function verify(directory) {
+    if (readdirSync(directory).sort().join(',') !== 'LICENSE,electron.exe,resources' ||
+        readdirSync(join(directory, 'resources')).join(',') !== 'default_app.asar' ||
+        readFileSync(join(directory, 'electron.exe'), 'utf8') !== 'stock' ||
+        readFileSync(join(directory, 'LICENSE'), 'utf8') !== 'license' ||
+        readFileSync(join(directory, 'resources', 'default_app.asar'), 'utf8') !== 'fixture app') {
+      throw new Error('invalid fixture stock')
+    }
+    return 23
+  }
+
+  const artifacts = (revision) => ({
+    appBytes: Buffer.from(`portable ${revision}`),
+    setupBytes: Buffer.from(`setup ${revision}`),
+    importerBytes: Buffer.from(`importer ${revision}`),
+    stock,
+  })
+  const run = (build) => withBuildLock(root, intermediate, build)
+  const publish = (revision, { move, verifyStock = verify } = {}) =>
+    run((workspace) => publishCandidate(root, workspace, artifacts(revision), verifyStock, move))
+  const outputBytes = () => fileNames.map((name) => readFileSync(join(release, name), 'utf8'))
+  return { root, intermediate, release, stock, verify, run, publish, outputBytes }
+}
+
+function denied() {
+  return Object.assign(new Error('synthetic sharing violation'), { code: 'EPERM' })
+}
+
+test('publication keeps fixed names, preserves unrelated files and reuses the verified runtime', (t) => {
+  const f = fixture(t)
+  mkdirSync(join(f.release, 'historical'), { recursive: true })
+  writeFileSync(join(f.release, 'historical', portable), 'historical copy')
+  writeFileSync(join(f.release, 'builder-debug.yml'), 'keep')
+  const runtime = join(f.release, sidecar)
+
+  f.publish(1)
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+  f.verify(runtime)
+  const executable = join(runtime, 'electron.exe')
+  assert.equal(lstatSync(executable).nlink, 1)
+
+  f.publish(2, { move(source, destination) {
+    assert.notEqual(basename(source), sidecar)
+    assert.notEqual(basename(destination), sidecar)
+    if (source === join(f.release, portable)) {
+      for (const name of ['7zip', 'nsis-built']) {
+        const scratch = join(f.intermediate, '.package-lock', name)
+        mkdirSync(scratch)
+        writeFileSync(join(scratch, 'fixture.exe'), 'build scratch')
+      }
+    }
+    renameSync(source, destination)
+  } })
+  assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+  assert.equal(readFileSync(join(f.release, 'builder-debug.yml'), 'utf8'), 'keep')
+  assert.equal(readFileSync(join(f.release, 'historical', portable), 'utf8'), 'historical copy')
+  assert.deepEqual(readdirSync(f.release).sort(), [...fileNames, sidecar, 'builder-debug.yml', 'historical'].sort())
+  assert.deepEqual(readdirSync(f.intermediate), [])
+})
+
+test('publication repairs stale managed runtime entries and retains exact stock including licenses', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  const runtime = join(f.release, sidecar)
+  writeFileSync(join(runtime, 'electron.exe'), 'stale')
+  rmSync(join(runtime, 'LICENSE'))
+
+  f.publish(2)
+  assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+  assert.equal(f.verify(runtime), 23)
+  assert.equal(readFileSync(join(f.stock, 'electron.exe'), 'utf8'), 'stock')
+})
+
+test('publication rejects invalid stock or a bad staged copy before changing existing artifacts', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  const runtime = join(f.release, sidecar)
+  writeFileSync(join(runtime, 'electron.exe'), 'stale')
+  assert.throws(() => f.publish(2, { verifyStock(directory) {
+    if (basename(directory) === sidecar) {
+      if (directory === runtime) return f.verify(directory)
+      throw new Error('invalid staged runtime')
+    }
+    return f.verify(directory)
+  } }), /invalid staged runtime/)
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+  assert.equal(readFileSync(join(runtime, 'electron.exe'), 'utf8'), 'stale')
+  assert.deepEqual(readdirSync(f.intermediate), [])
+
+  writeFileSync(join(f.stock, 'LICENSE'), 'invalid stock')
+  assert.throws(() => f.publish(3), /invalid fixture stock/)
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+})
+
+test('an occupied old target restores previous moves and allows a normal retry', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  assert.throws(() => f.publish(2, { move(source, destination) {
+    if (source === join(f.release, installer)) throw denied()
+    renameSync(source, destination)
+  } }), /无法替换 AliasMode-Manager-x64-setup.exe（EPERM）。发布已回滚/)
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+  assert.deepEqual(readdirSync(f.intermediate), [])
+  f.publish(3)
+  assert.deepEqual(f.outputBytes(), ['portable 3', 'setup 3', 'importer 3'])
+})
+
+test('failed installation after moving new artifacts restores old executables and runtime', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  const runtime = join(f.release, sidecar)
+  writeFileSync(join(runtime, 'electron.exe'), 'old runtime')
+
+  assert.throws(() => f.publish(2, { move(source, destination) {
+    if (destination === runtime && basename(join(source, '..')) === 'staged') throw denied()
+    renameSync(source, destination)
+  } }), /无法替换 import-legacy-runtime（EPERM）。发布已回滚/)
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+  assert.equal(readFileSync(join(runtime, 'electron.exe'), 'utf8'), 'old runtime')
+  assert.deepEqual(readdirSync(f.intermediate), [])
+})
+
+test('failed rollback retains the old artifact in a named recovery directory and blocks another build', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  assert.throws(() => f.publish(2, { move(source, destination) {
+    if (destination === join(f.release, installer)) throw denied()
+    renameSync(source, destination)
+  } }), /未能回滚 AliasMode-Manager-x64-setup.exe。请从 .*package-lock 中的 backup 恢复/)
+  assert.equal(readFileSync(join(f.intermediate, '.package-lock', 'backup', installer), 'utf8'), 'setup 1')
+  assert.equal(readFileSync(join(f.release, portable), 'utf8'), 'portable 1')
+  assert.equal(readFileSync(join(f.release, importer), 'utf8'), 'importer 1')
+  assert.throws(() => f.publish(3), /打包锁 .* 已存在/)
+})
+
+test('publication rejects linked release paths and conflicting output types', (t) => {
+  const f = fixture(t)
+  const elsewhere = join(f.root, 'other')
+  mkdirSync(elsewhere)
+  symlinkSync(elsewhere, f.release, 'junction')
+  assert.throws(() => f.publish(1), /release 的类型或链接/)
+  assert.deepEqual(readdirSync(elsewhere), [])
+  rmSync(f.release)
+  mkdirSync(join(f.release, importer), { recursive: true })
+  assert.throws(() => f.publish(2), /import-legacy.exe 的类型或链接/)
+  assert.deepEqual(readdirSync(f.release), [importer])
+})
+
+test('publication protects unknown runtime contents and linked managed entries', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  const runtime = join(f.release, sidecar)
+  const extra = join(runtime, 'resources', 'user-file')
+  writeFileSync(extra, 'unrelated')
+  assert.throws(() => f.publish(2), /现有导入运行库含未托管文件或目录/)
+  assert.equal(readFileSync(extra, 'utf8'), 'unrelated')
+  rmSync(extra)
+
+  const executable = join(runtime, 'electron.exe')
+  rmSync(executable)
+  linkSync(join(f.stock, 'electron.exe'), executable)
+  assert.throws(() => f.publish(3), /electron.exe 的类型或链接/)
+  assert.equal(readFileSync(executable, 'utf8'), 'stock')
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+})
+
+for (const timing of ['first move', 'backup move', 'final install']) {
+  test(`publication protects a user file added during ${timing}`, (t) => {
+    const f = fixture(t)
+    f.publish(1)
+    const runtime = join(f.release, sidecar)
+    const lock = join(f.intermediate, '.package-lock')
+    const backup = join(lock, 'backup', sidecar)
+    const userFile = (directory) => join(directory, 'resources', 'user-file')
+    writeFileSync(join(runtime, 'electron.exe'), 'stale')
+
+    let injected = false
+    try {
+      assert.throws(() => f.publish(2, { move(source, destination) {
+        if (!injected && timing === 'first move') {
+          writeFileSync(userFile(runtime), 'user data', { flag: 'wx' })
+          injected = true
+        }
+        renameSync(source, destination)
+        if ((timing === 'backup move' && destination === backup) ||
+            (timing === 'final install' && destination === runtime && source === join(lock, 'staged', sidecar))) {
+          writeFileSync(userFile(backup), 'user data', { flag: 'wx' })
+          injected = true
+        }
+      } }), /导入运行库备份.*package-lock.*backup/)
+    } finally {
+      assert.ok(injected, 'the fault injection ran')
+      const preserved = [runtime, backup].map(userFile).find(existsSync)
+      assert.ok(preserved, 'the injected user file survived publication cleanup')
+      assert.equal(readFileSync(preserved, 'utf8'), 'user data')
+    }
+
+    assert.equal(readFileSync(join(backup, 'electron.exe'), 'utf8'), 'stale')
+    assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+    f.verify(runtime)
+    assert.throws(() => f.publish(3), /打包锁 .* 已存在/)
+  })
+}
+
+for (const conflict of ['portable directory', 'setup hard link', 'unexpected backup file']) {
+  test(`publication retains the ${conflict} introduced after preflight`, (t) => {
+    const f = fixture(t)
+    f.publish(1)
+    const lock = join(f.intermediate, '.package-lock')
+    const backup = join(lock, 'backup')
+    const savedPortable = join(f.root, 'original-portable.exe')
+    const savedSetup = join(f.root, 'linked-setup.exe')
+    const marker = conflict === 'portable directory' ? join(backup, portable, 'marker')
+      : join(backup, conflict === 'setup hard link' ? installer : 'marker')
+
+    let injected = false
+    try {
+      assert.throws(() => f.publish(2, { move(source, destination) {
+        if (conflict === 'portable directory' && destination === join(backup, portable)) {
+          renameSync(source, savedPortable)
+          mkdirSync(source)
+          writeFileSync(join(source, 'marker'), 'user data')
+          injected = true
+        }
+        renameSync(source, destination)
+        if (conflict === 'setup hard link' && destination === join(backup, installer)) {
+          linkSync(destination, savedSetup)
+          injected = true
+        }
+        if (conflict === 'unexpected backup file' && destination === join(f.release, importer)) {
+          writeFileSync(marker, 'user data', { flag: 'wx' })
+          injected = true
+        }
+      } }), /无法安全清理发布备份.*package-lock.*backup/)
+    } finally {
+      assert.ok(injected, 'the fault injection ran')
+      assert.ok(existsSync(marker), 'the conflicting backup entry survived cleanup')
+      assert.equal(readFileSync(marker, 'utf8'), conflict === 'setup hard link' ? 'setup 1' : 'user data')
+    }
+
+    const original = conflict === 'portable directory' ? savedPortable : join(backup, portable)
+    assert.equal(readFileSync(original, 'utf8'), 'portable 1')
+    assert.equal(readFileSync(join(backup, importer), 'utf8'), 'importer 1')
+    assert.deepEqual(f.outputBytes(), ['portable 2', 'setup 2', 'importer 2'])
+    assert.throws(() => f.publish(3), /打包锁 .* 已存在/)
+  })
+}
+
+test('failed publication retains a replacement directory moved back into staging', (t) => {
+  const f = fixture(t)
+  f.publish(1)
+  const staged = join(f.intermediate, '.package-lock', 'staged')
+  const installed = join(f.release, portable)
+  const marker = join(staged, portable, 'marker')
+  const movedAside = join(f.root, 'new-portable.exe')
+
+  let injected = false
+  try {
+    assert.throws(() => f.publish(2, { move(source, destination) {
+      if (source === join(staged, installer) && !injected) {
+        renameSync(installed, movedAside)
+        mkdirSync(installed)
+        writeFileSync(join(installed, 'marker'), 'user data')
+        injected = true
+      }
+      if (source === join(staged, installer)) throw denied()
+      renameSync(source, destination)
+    } }), /EPERM.*发布已回滚.*无法安全清理发布暂存.*package-lock.*staged/)
+  } finally {
+    assert.ok(injected, 'the fault injection ran')
+    assert.ok(existsSync(marker), 'the conflicting staged entry survived cleanup')
+    assert.equal(readFileSync(marker, 'utf8'), 'user data')
+  }
+
+  assert.deepEqual(f.outputBytes(), ['portable 1', 'setup 1', 'importer 1'])
+  assert.equal(readFileSync(movedAside, 'utf8'), 'portable 2')
+  assert.throws(() => f.publish(3), /打包锁 .* 已存在/)
+})
+
+test('the build lock rejects concurrent work and releases after a failed build', (t) => {
+  const f = fixture(t)
+  assert.throws(() => f.run(() => f.run(() => assert.fail('second build acquired lock'))), /打包锁 .* 已存在/)
+  assert.deepEqual(readdirSync(f.intermediate), [])
+  assert.equal(f.run(() => 'ran'), 'ran')
+})
+
+test('NSIS builds repeat in a clean output directory and restore prior contents on error', (t) => {
+  const f = fixture(t)
+  const output = join(f.intermediate, 'target', 'bundle', 'nsis')
+  const current = 'AliasMode Manager Rust_0.1.0_x64-setup.exe'
+  mkdirSync(output, { recursive: true })
+  writeFileSync(join(output, current), 'previous package')
+  writeFileSync(join(output, 'notes.txt'), 'unrelated')
+  const build = (fail) => f.run((workspace) => withFreshNsis(f.root, output, workspace, () => {
+    assert.deepEqual(readdirSync(output), [])
+    writeFileSync(join(output, current), 'new package')
+    if (fail) throw new Error('bundle failed')
+    return selectInstaller(readdirSync(output), '0.1.0')
+  }))
+
+  assert.equal(build(false), current)
+  assert.throws(() => build(true), /bundle failed/)
+  assert.equal(build(false), current)
+  assert.equal(readFileSync(join(output, 'notes.txt'), 'utf8'), 'unrelated')
+  assert.equal(readFileSync(join(output, current), 'utf8'), 'previous package')
+  assert.deepEqual(readdirSync(join(f.intermediate, 'target', 'bundle')), ['nsis'])
+  assert.deepEqual(readdirSync(f.intermediate), ['target'])
+})
+
+function nsisRecoveryFixture(t) {
+  const f = fixture(t)
+  const output = join(f.intermediate, 'bundle', 'nsis')
+  const lock = join(f.intermediate, '.package-lock')
+  mkdirSync(output, { recursive: true })
+  writeFileSync(join(output, 'setup.exe'), 'previous setup')
+  const build = (move) => f.run((workspace) => withFreshNsis(f.root, output, workspace, () => {
+    writeFileSync(join(output, 'setup.exe'), 'new setup')
+    return 'built'
+  }, move))
+  return { ...f, output, lock, build }
+}
+
+const windowsRename = { skip: process.platform !== 'win32' }
+
+test('NSIS cleanup retries a transient sharing violation without repeating successful moves', windowsRename, (t) => {
+  const f = nsisRecoveryFixture(t)
+  const attempts = []
+  assert.equal(f.build((source, destination) => {
+    const name = basename(destination)
+    attempts.push(name)
+    if (name === 'nsis-built' && attempts.length === 2) throw denied()
+    renameSync(source, destination)
+  }), 'built')
+  assert.deepEqual(attempts, ['nsis-before', 'nsis-built', 'nsis-built', 'nsis'])
+  assert.equal(readFileSync(join(f.output, 'setup.exe'), 'utf8'), 'previous setup')
+  assert.deepEqual(readdirSync(f.intermediate), ['bundle'])
+})
+
+test('NSIS cleanup stops after bounded retries and preserves the backup on a persistent sharing violation', windowsRename, (t) => {
+  const f = nsisRecoveryFixture(t)
+  const attempts = []
+  assert.throws(() => f.build((source, destination) => {
+    const name = basename(destination)
+    attempts.push(name)
+    if (name === 'nsis-built') throw denied()
+    renameSync(source, destination)
+  }), /无法恢复 NSIS 中间输出（EPERM）/)
+  assert.deepEqual(attempts, ['nsis-before', ...Array(4).fill('nsis-built')])
+  assert.equal(readFileSync(join(f.lock, 'nsis-before', 'setup.exe'), 'utf8'), 'previous setup')
+  assert.equal(readFileSync(join(f.output, 'setup.exe'), 'utf8'), 'new setup')
+  assert.throws(() => f.run(() => assert.fail('build acquired a recovery lock')), /打包锁 .* 已存在/)
+})
+
+test('NSIS cleanup checks that the destination is still vacant after a transient sharing violation', windowsRename, (t) => {
+  const f = nsisRecoveryFixture(t)
+  let attempts = 0
+  assert.throws(() => f.build((source, destination) => {
+    if (basename(destination) === 'nsis-built') {
+      attempts++
+      writeFileSync(destination, 'unexpected destination', { flag: 'wx' })
+      throw denied()
+    }
+    renameSync(source, destination)
+  }), /无法恢复 NSIS 中间输出（EEXIST）/)
+  assert.equal(attempts, 1)
+  assert.equal(readFileSync(join(f.lock, 'nsis-built'), 'utf8'), 'unexpected destination')
+  assert.equal(readFileSync(join(f.lock, 'nsis-before', 'setup.exe'), 'utf8'), 'previous setup')
+  assert.equal(readFileSync(join(f.output, 'setup.exe'), 'utf8'), 'new setup')
+})
+
+function missing7Zip(command) {
+  if (command === '7z.exe') {
+    const cause = Object.assign(new Error('synthetic missing executable'), { code: 'ENOENT' })
+    throw new Error('could not launch 7-Zip', { cause })
+  }
+}
+
+function installSynthetic7Zip(project) {
+  let directory = project
+  for (const name of ['electron-builder', 'app-builder-lib', 'electron-winstaller']) {
+    directory = join(directory, 'node_modules', name)
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'package.json'), JSON.stringify({ name }))
+  }
+  const vendor = join(directory, 'vendor')
+  mkdirSync(vendor)
+  writeFileSync(join(vendor, '7z-x64.exe'), 'fixture EXE')
+  writeFileSync(join(vendor, '7z-x64.dll'), 'fixture DLL')
+  return vendor
+}
+
+test('installed 7-Zip is preferred and reports unsupported formats and execution failures', (t) => {
+  const f = fixture(t)
+  const programFiles = join(f.root, 'Program Files')
+  const installed = join(programFiles, '7-Zip', '7z.exe')
+  mkdirSync(join(programFiles, '7-Zip'), { recursive: true })
+  writeFileSync(installed, 'installed 7-Zip')
+  f.run((workspace) => {
+    assert.equal(nsisInspector(f.root, workspace, { env: { ProgramFiles: programFiles } }, (command, args) => {
+      assert.equal(command, installed)
+      assert.deepEqual(args, ['i', '-sccUTF-8'])
+      return Buffer.from('Formats:\n    Nsis')
+    }), installed)
+    assert.throws(() => nsisInspector(f.root, workspace, { env: {} }, (command) => {
+      assert.equal(command, '7z.exe')
+      return Buffer.from('Formats:\n    7z')
+    }), /需要支持 NSIS/)
+    assert.throws(() => nsisInspector(f.root, workspace, { env: {} }, () => { throw denied() }), { code: 'EPERM' })
+    assert.deepEqual(readdirSync(workspace.path), [])
+  })
+})
+
+test('missing system 7-Zip uses the paired project EXE and DLL and checks NSIS support', (t) => {
+  const f = fixture(t)
+  const vendor = installSynthetic7Zip(f.root)
+  f.run((workspace) => {
+    const selected = nsisInspector(f.root, workspace, { env: {} }, (command) => {
+      missing7Zip(command)
+      assert.equal(command, join(workspace.path, '7zip', '7z.exe'))
+      assert.equal(readFileSync(command, 'utf8'), 'fixture EXE')
+      assert.equal(readFileSync(join(workspace.path, '7zip', '7z.dll'), 'utf8'), 'fixture DLL')
+      return Buffer.from('Formats:\n    Nsis')
+    })
+    assert.equal(basename(selected), '7z.exe')
+  })
+  assert.deepEqual(readdirSync(f.intermediate), [])
+  assert.throws(() => f.run((workspace) => nsisInspector(f.root, workspace, { env: {} }, (command) => {
+    missing7Zip(command)
+    return Buffer.from('Formats:\n    7z')
+  })), /需要支持 NSIS/)
+
+  rmSync(join(vendor, '7z-x64.dll'))
+  assert.throws(() => f.run((workspace) => nsisInspector(f.root, workspace, { env: {} }, (command) => {
+    missing7Zip(command)
+    assert.fail('must not run a partial 7-Zip installation')
+  })), /项目依赖中的 7z-x64.exe 或 7z-x64.dll 不可用/)
+})
+
+test('missing system 7-Zip rejects vendor directories linked outside the dependency tree', (t) => {
+  const f = fixture(t)
+  const vendor = installSynthetic7Zip(f.root)
+  const external = join(f.root, 'foreign-vendor')
+  renameSync(vendor, external)
+  symlinkSync(external, vendor, 'junction')
+  assert.throws(() => f.run((workspace) => nsisInspector(f.root, workspace, { env: {} }, (command) => {
+    missing7Zip(command)
+    assert.fail('must not run linked vendor binaries')
+  })), /项目依赖中的 7z-x64.exe 或 7z-x64.dll 不可用/)
 })
